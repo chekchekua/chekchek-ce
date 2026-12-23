@@ -183,7 +183,7 @@ zstd = { version = "0.13", default-features = false }
 # Free space on the data directory's disk before a copy or an upgrade (server::jobs): statvfs /
 # GetDiskFreeSpaceExW without unsafe code. 1.1.0 builds on the rustix 1 and windows-sys 0.61 that
 # the lock file already has.
-fs4 = { version = "=1.1.0", default-features = false }
+fs4 = { version = "=1.1.1", default-features = false }
 
 # Testing
 proptest = "1"
