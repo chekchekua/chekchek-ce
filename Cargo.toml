@@ -179,7 +179,7 @@ lopdf = { version = "0.46", default-features = false }
 rust_xlsxwriter = { version = "0.102", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Prebuilt demo database images (`ledgerd demo-image build`): zstd-compressed SQLite
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 # Free space on the data directory's disk before a copy or an upgrade (server::jobs): statvfs /
 # GetDiskFreeSpaceExW without unsafe code. 1.1.0 builds on the rustix 1 and windows-sys 0.61 that
 # the lock file already has.
