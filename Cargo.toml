@@ -174,7 +174,7 @@ itertools = "0.14"
 typst = "0.15.1"
 typst-pdf = "0.15.1"
 typst-layout = "0.15.1"
-lopdf = { version = "0.46", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 # XLSX export of any report; zip reads the files back in tests
 rust_xlsxwriter = { version = "0.102", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
