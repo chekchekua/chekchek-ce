@@ -74,6 +74,7 @@ pub fn convert(conn: &mut Connection) -> store::Result<()> {
             for (old, table) in TABLES {
                 if store::old_table_exists(conn, old)? {
                     conn.execute_batch(&format!(
+                        // sql-text: the old and the new name are constants of the code
                         "ALTER TABLE \"{old}\" RENAME TO {}",
                         table.name()
                     ))?;

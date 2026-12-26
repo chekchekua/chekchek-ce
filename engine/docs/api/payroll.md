@@ -951,7 +951,7 @@
 
 ```json
 {"doc":{"type":"payroll.salary_payment","org":"$org","date":"2026-11-12","header":{"period":"2026-10","method":"BANK","bankAccount":"$bank"}}}
-→ {"id":"$id6","type":"payroll.salary_payment","org":"$org","number":"","date":"2026-11-12","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"period":"2026-10","method":"BANK","bankAccount":"$bank","method$":"Через банк","bankAccount$":"Поточний рахунок"},"tables":{"payments":[{"employee":"$b","account":"661","amount":"49500.00","rowOrigin":{"key":"$b|661|","rule":"payroll.payment_due","stamp":"86514c842dd2a17c"},"employee$":"Петренко Олег Васильович","account$":"Заробітна плата (661)","employee$role":"EMPLOYEE","employee$role$":"Працівник"}]},"tota…
+→ {"id":"$id6","type":"payroll.salary_payment","org":"$org","number":"","date":"2026-11-12","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"period":"2026-10","method":"BANK","bankAccount":"$bank","method$":"Через банк","bankAccount$":"Поточний рахунок"},"tables":{"payments":[{"employee":"$b","account":"661","amount":"49500.00","rowOrigin":{"key":"$b|661|","rule":"payroll.payment_due","stamp":"f6e31297bd0861c5"},"employee$":"Петренко Олег Васильович","account$":"Заробітна плата (661)","employee$role":"EMPLOYEE","employee$role$":"Працівник"}]},"tota…
 ```
 
 Помилки з випадків:

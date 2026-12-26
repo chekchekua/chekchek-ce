@@ -3213,8 +3213,7 @@ mod tests {
         let file = dir.path().join("a.db");
         let vacuum = |to: &std::path::Path| {
             let c = store::open(&file).unwrap();
-            c.execute("VACUUM INTO ?1", [to.to_string_lossy().as_ref()])
-                .unwrap();
+            store::copy_into(&c, to).unwrap();
         };
         let inside = std::sync::Barrier::new(2);
         let (go, wait_go) = std::sync::mpsc::channel::<()>();
@@ -3353,8 +3352,7 @@ mod tests {
                     inside.wait();
                     wait_go.recv().unwrap();
                     let c = store::open(&file).unwrap();
-                    c.execute("VACUUM INTO ?1", [copy.to_string_lossy().as_ref()])
-                        .unwrap();
+                    store::copy_into(&c, &copy).unwrap();
                     drop(c);
                     copied.store(true, Ordering::SeqCst);
                 })

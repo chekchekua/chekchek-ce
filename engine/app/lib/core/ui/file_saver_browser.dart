@@ -98,6 +98,21 @@ final class BlobUrls {
 /// `text/csv`, not `text/csv;charset=utf-8`.
 String bareMediaType(String type) => type.split(';').first.trim();
 
+/// The media type under which a file is shown in a tab or a viewer. A `blob:`
+/// page belongs to the address of the program, so a page or an XML document
+/// (it may be XHTML) would run its scripts with the session of the user: such a
+/// file is shown as plain text, whatever its [type] says.
+String viewedMediaType(String type) {
+  final media = bareMediaType(type).toLowerCase();
+  final active =
+      media.isEmpty ||
+      media.contains('html') ||
+      media.contains('script') ||
+      media.endsWith('/xml') ||
+      media.endsWith('+xml');
+  return active ? 'text/plain;charset=utf-8' : type;
+}
+
 /// Files in the web client, saved where this window can save them and opened
 /// where it can show them ([AppWindow]):
 ///
@@ -140,7 +155,7 @@ final class BrowserFiles {
       browser.download(_urls.keep(bytes, type), fileName);
       return savedOnAndroid(fileName);
     }
-    final url = _urls.keep(bytes, type);
+    final url = _urls.keep(bytes, viewedMediaType(type));
     if (browser.openTab(url)) {
       return w.iosApp
           ? 'Файл «$fileName» відкрито в переглядачі. Зберегти чи надіслати '
@@ -187,7 +202,7 @@ final class BrowserFiles {
           break;
       }
     }
-    final url = _urls.keep(bytes, type);
+    final url = _urls.keep(bytes, viewedMediaType(type));
     browser.offerFile(
       FileOffer(
         title: 'Файл «$fileName» готовий',

@@ -379,9 +379,7 @@ fn two_writers_cannot_overcover_one_basis() {
     let dir = std::env::temp_dir().join(format!("covers-{}", Id::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("base.db");
-    t.conn
-        .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-        .unwrap();
+    engine::testing::copy_base(&t.conn, &path);
     let app = Arc::clone(&t.app);
     let doc = t.doc_json(
         "test_decl",

@@ -6,6 +6,8 @@
 //! Anyone can see the database names before login, but the data directory and the database files
 //! (`dataDir`, `bases[].file`) are shown only to this computer (`Ctx::is_this_computer`): not to
 //! another computer on the network or a client of `serve --data-dir`, with or without a session.
+//! What the upgrade of a database left or could not do (`bases[].upgrade`) quotes its data, so it is
+//! told in full only to this computer and to a session of that database.
 
 use engine::Error;
 use serde::Serialize;
@@ -49,9 +51,17 @@ impl ServerUseCase for List {
             .registry()?
             .bases
             .iter()
-            .map(|e| BaseView {
-                upgrade: ctx.services().upgrades.of(&e.id),
-                ..BaseView::of(dir, e, paths)
+            .map(|e| {
+                let upgrade = ctx.services().upgrades.of(&e.id);
+                let sees_the_base = paths || ctx.who().is_some_and(|s| s.base == e.id);
+                BaseView {
+                    upgrade: if sees_the_base {
+                        upgrade
+                    } else {
+                        upgrade.map(crate::upgrade::BaseUpgrade::for_everyone)
+                    },
+                    ..BaseView::of(dir, e, paths)
+                }
             })
             .collect();
         Ok(ListOutput {

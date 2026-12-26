@@ -340,20 +340,18 @@ pub struct UahFigures {
     pub events: Option<VatEvents>,
 }
 
-/// The balance of the contract of `deal` before `doc`, without the document's own movements: what
-/// its posting reads (`engine::settlements::balance` of the posting), through bounded reads.
+/// The balance that `doc` settles under the contract of `deal`, without its own movements: what its
+/// posting reads (`engine::settlements::balance` of the posting), through bounded reads. A document
+/// of an invoice for payment settles the balance of that invoice.
 pub fn deal_balance(
     ctx: &dyn engine::BoundedReads,
     doc: &Document,
     deal: &engine::settlements::Deal,
     side: engine::settlements::Side,
 ) -> Result<engine::settlements::Balance> {
-    engine::settlements::balance_at(
+    engine::settlements::document_balance(
         ctx,
-        &doc.org,
-        doc.date,
-        kernel::MomentBound::Before(doc.moment()),
-        &engine::registers::Exclude::recorder(doc.id),
+        doc,
         engine::typed::Ref::new(deal.counterparty),
         engine::typed::Ref::new(deal.contract),
         side,

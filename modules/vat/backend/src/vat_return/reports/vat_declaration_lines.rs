@@ -133,10 +133,10 @@ fn line_sources(
             push(L14, *id, -*base, -*vat);
         }
         let (base, vat) = r.line15();
-        if let Some(m) = r.moves.last()
+        if let Some(document) = r.document()
             && !(base.is_zero() && vat.is_zero())
         {
-            push(L15, m.recorder, -base, -vat);
+            push(L15, document, -base, -vat);
         }
         for d in &r.nomenclature {
             push(L15, d.receipt, Amount::ZERO, -d.vat);

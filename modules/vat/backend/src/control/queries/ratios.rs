@@ -929,7 +929,7 @@ pub fn adjustment_expected(
 /// counterparty's name is printed as it is (`ТОВ «Альфа-Маркет»`, `ФОП Коваленко Ірина Василівна`),
 /// without a second pair of quotes. A contract named «Договір …» is printed as it is (with a
 /// lower-case first letter after the comma), any other contract name as `договір «…»`.
-pub fn key_label(ctx: &ReadCtx<'_>, key: ContractKey) -> Result<String> {
+pub fn key_label(ctx: &dyn PostingReads, key: ContractKey) -> Result<String> {
     let cp = match key.counterparty {
         Some(c) => ctx.repr(&c.to_string())?.trim().to_string(),
         None => "без контрагента".to_string(),

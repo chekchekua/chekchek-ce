@@ -149,7 +149,7 @@ pub fn set(conn: &Connection, app: &App) -> rusqlite::Result<usize> {
         };
         platform_write(|| {
             if rebuild {
-                conn.execute_batch(&format!("DROP INDEX {name}"))?;
+                store::drop_index(conn, name)?;
             }
             conn.execute_batch(ddl)
         })?;
@@ -157,7 +157,7 @@ pub fn set(conn: &Connection, app: &App) -> rusqlite::Result<usize> {
     }
     for (name, _) in &held {
         if !expected.iter().any(|(e, _)| e == name) {
-            platform_write(|| conn.execute_batch(&format!("DROP INDEX {name}")))?;
+            platform_write(|| store::drop_index(conn, name))?;
             n += 1;
         }
     }

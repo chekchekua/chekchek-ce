@@ -230,12 +230,15 @@ pub fn file_type_of(name: &str) -> Option<&'static FileType> {
     FILE_TYPES.iter().find(|t| t.ext == ext)
 }
 
+/// The MIME type of a file whose name or content is of no allowed type: a program only saves it.
+const UNKNOWN_TYPE: &str = "application/octet-stream";
+
 /// A file name as it is stored: the last part of a path (`C:\Скани\договір.pdf` → `договір.pdf`),
 /// without control characters or invisible text-direction marks (`U+202E` would show
 /// `рахунок\u{202E}fdp.exe` as `рахунокexe.pdf`), with the characters Windows does not allow in a
 /// name (`< > : " | ? *`) replaced by `_`, and without spaces and dots at the end (Windows drops
 /// them). The client never passes a name to a shell: the temporary copy it opens is
-/// `<id>.<extension>`.
+/// `<id>.pdf`.
 pub fn clean_name(name: &str) -> String {
     // saturate: a name without a path is the name itself
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
@@ -392,7 +395,7 @@ pub struct Limits {
     pub max_files: usize,
 }
 
-const COLS: &str = "id, owner_kind, owner_type, owner_id, org_id, file_name, mime, size, sha256, \
+const COLS: &str = "id, owner_kind, owner_type, owner_id, org_id, file_name, size, sha256, \
                     created_at, created_by, deletion_mark, marked_at, marked_by";
 
 struct Row {
@@ -402,7 +405,6 @@ struct Row {
     owner_id: Id,
     org: Option<Id>,
     name: String,
-    mime: String,
     size: i64,
     sha256: String,
     created_at: String,
@@ -420,14 +422,13 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         owner_id: r.get(3)?,
         org: r.get(4)?,
         name: r.get(5)?,
-        mime: r.get(6)?,
-        size: r.get(7)?,
-        sha256: r.get(8)?,
-        created_at: r.get(9)?,
-        created_by: r.get(10)?,
-        deletion_mark: r.get(11)?,
-        marked_at: r.get(12)?,
-        marked_by: r.get(13)?,
+        size: r.get(6)?,
+        sha256: r.get(7)?,
+        created_at: r.get(8)?,
+        created_by: r.get(9)?,
+        deletion_mark: r.get(10)?,
+        marked_at: r.get(11)?,
+        marked_by: r.get(12)?,
     })
 }
 
@@ -521,8 +522,11 @@ impl ReadCtx<'_> {
             owner_type: r.owner_type,
             owner_id: r.owner_id,
             org: r.org,
-            name: r.name,
-            mime: r.mime,
+            mime: file_type_of(&r.name)
+                // saturate: a name of no allowed type is a file the program only saves
+                .map_or(UNKNOWN_TYPE, |t| t.mime)
+                .to_string(),
+            name: clean_name(&r.name),
             size,
             size_label: size_label(size),
             sha256: r.sha256,
@@ -607,12 +611,18 @@ impl ReadCtx<'_> {
                 "SELECT {COLS}, c.content FROM pri_core_attachments a
                      JOIN pri_core_attachment_contents c ON c.attachment_id = a.id WHERE a.id = ?1"
             ))?
-            .query_row([id], |r| Ok((row(r)?, r.get::<_, Vec<u8>>(14)?)))
+            .query_row([id], |r| Ok((row(r)?, r.get::<_, Vec<u8>>(13)?)))
             .optional()?;
         let Some((r, bytes)) = found else {
             return Err(not_found(id));
         };
-        Ok((self.attachment_of(r, None)?, bytes))
+        let mut file = self.attachment_of(r, None)?;
+        // `attachment.create` checks this too, but a database taken in from outside has rows that
+        // no `create` saw.
+        if file_type_of(&file.name).is_some_and(|t| !t.signature.matches(&bytes)) {
+            file.mime = UNKNOWN_TYPE.to_string();
+        }
+        Ok((file, bytes))
     }
 }
 
@@ -928,6 +938,47 @@ mod tests {
         let (file, bytes) = t.read(|ctx| ctx.attachment(&id));
         assert_eq!(bytes, PDF);
         assert!(!file.deletion_mark);
+    }
+
+    /// A database taken in from outside may say anything of its files: what a file is goes by its
+    /// name and its content, not by the stored type.
+    #[test]
+    fn the_type_of_a_file_is_not_what_its_row_says() {
+        let (t, contract, id) = contract_with_scan();
+        let put = |name: &str, content: &[u8]| -> Id {
+            let new = Id::new();
+            crate::platform::write_guard::platform_write(|| {
+                t.conn.execute(
+                    "INSERT INTO pri_core_attachments(id, owner_kind, owner_type, owner_id, org_id,
+                         file_name, mime, size, sha256, created_at, created_by, deletion_mark)
+                     SELECT ?1, owner_kind, owner_type, owner_id, org_id, ?2, 'application/pdf',
+                         size, sha256, created_at, created_by, 0
+                       FROM pri_core_attachments WHERE id = ?3",
+                    rusqlite::params![new, name, id],
+                )?;
+                t.conn.execute(
+                    "INSERT INTO pri_core_attachment_contents(attachment_id, content)
+                     VALUES (?1, ?2)",
+                    rusqlite::params![new, content],
+                )
+            })
+            .expect("a row of a stranger");
+            new
+        };
+        let page = b"<html><script>1</script></html>";
+        let command = put("Договір.terminal", page);
+        let marked = put("договір\u{202E}fdp.exe", page);
+        let fake = put("Рахунок.pdf", page);
+        let read = |id: &Id| t.read(|ctx| ctx.attachment(id)).0;
+        assert_eq!(read(&id).mime, "application/pdf");
+        for id in [&command, &marked, &fake] {
+            assert_eq!(read(id).mime, UNKNOWN_TYPE, "{}", read(id).name);
+        }
+        assert_eq!(read(&marked).name, "договірfdp.exe");
+        let owner = t.read(|ctx| ctx.attachment_owner(&contract));
+        let listed = t.read(|ctx| ctx.attachments_of(&owner));
+        let listed = listed.iter().find(|a| a.id == command).expect("listed");
+        assert_eq!(listed.mime, UNKNOWN_TYPE);
     }
 
     #[test]

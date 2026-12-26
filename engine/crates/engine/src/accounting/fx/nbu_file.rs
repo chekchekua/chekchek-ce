@@ -740,7 +740,7 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     /// The memory of a small file: what a row keeps does not grow with the names and the cells the
-    /// reader does not need.
+    /// reader does not need. The peak is that of the process: the tests run each in one of its own.
     fn within_memory(file: &str, bound: u64) -> Result<Vec<NbuRate>, String> {
         let (out, peak) = crate::testing::peak_memory_of(|| parse(file.as_bytes()));
         eprintln!("file {} KiB, peak {peak:?}", file.len() / 1024);
@@ -750,39 +750,57 @@ mod tests {
 
     #[test]
     fn a_long_name_of_a_column_is_not_kept_by_every_row() {
-        let name = "x".repeat(1024 * 1024);
-        let rows = "04.12.2026,USD,41.4,1,\n".repeat(400);
-        let file = format!("exchangedate,cc,rate,units,{name}\n{rows}");
-        assert_eq!(within_memory(&file, 100 * MIB).unwrap().len(), 1);
+        crate::testing::in_own_process(
+            module_path!(),
+            "a_long_name_of_a_column_is_not_kept_by_every_row",
+            || {
+                let name = "x".repeat(1024 * 1024);
+                let rows = "04.12.2026,USD,41.4,1,\n".repeat(400);
+                let file = format!("exchangedate,cc,rate,units,{name}\n{rows}");
+                assert_eq!(within_memory(&file, 100 * MIB).unwrap().len(), 1);
+            },
+        );
     }
 
     #[test]
     fn a_json_record_keeps_only_the_fields_of_a_rate() {
-        let rate = r#"{"cc":"USD","rate":41.4,"exchangedate":"04.12.2026"}"#;
-        let other = r#"{"a":1,"b":2,"c":3,"d":[{},{},{}]},"#.repeat(MAX_RECORDS - 1);
-        let e = within_memory(&format!("[{other}{rate}]"), 100 * MIB).unwrap_err();
-        assert!(e.contains("запис 1: немає дати курсу"), "{e}");
+        crate::testing::in_own_process(
+            module_path!(),
+            "a_json_record_keeps_only_the_fields_of_a_rate",
+            || {
+                let rate = r#"{"cc":"USD","rate":41.4,"exchangedate":"04.12.2026"}"#;
+                let other = r#"{"a":1,"b":2,"c":3,"d":[{},{},{}]},"#.repeat(MAX_RECORDS - 1);
+                let e = within_memory(&format!("[{other}{rate}]"), 100 * MIB).unwrap_err();
+                assert!(e.contains("запис 1: немає дати курсу"), "{e}");
+            },
+        );
     }
 
     #[test]
     fn a_file_of_too_many_records_is_refused_by_every_format() {
-        let n = MAX_RECORDS + 1;
-        let files = [
-            format!(
-                "exchangedate,cc,rate,units\n{}",
-                "04.12.2026,USD,41.4,1\n".repeat(n)
-            ),
-            format!(
-                "[{}{{}}]",
-                r#"{"cc":"USD","rate":41.4,"exchangedate":"04.12.2026"},"#.repeat(n)
-            ),
-            "<currency><cc>USD</cc><rate>41.4</rate><exchangedate>04.12.2026</exchangedate></currency>"
-                .repeat(n),
-        ];
-        for file in files {
-            let e = within_memory(&file, 100 * MIB).unwrap_err();
-            assert!(e.contains("понад 200 000 записів"), "{e}");
-        }
+        crate::testing::in_own_process(
+            module_path!(),
+            "a_file_of_too_many_records_is_refused_by_every_format",
+            || {
+                let n = MAX_RECORDS + 1;
+                let files = [
+                format!(
+                    "exchangedate,cc,rate,units\n{}",
+                    "04.12.2026,USD,41.4,1\n".repeat(n)
+                ),
+                format!(
+                    "[{}{{}}]",
+                    r#"{"cc":"USD","rate":41.4,"exchangedate":"04.12.2026"},"#.repeat(n)
+                ),
+                "<currency><cc>USD</cc><rate>41.4</rate><exchangedate>04.12.2026</exchangedate></currency>"
+                    .repeat(n),
+            ];
+                for file in files {
+                    let e = within_memory(&file, 100 * MIB).unwrap_err();
+                    assert!(e.contains("понад 200 000 записів"), "{e}");
+                }
+            },
+        );
     }
 
     /// The text of an error quotes the beginning of a long cell, not the whole of it.

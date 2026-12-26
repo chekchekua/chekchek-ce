@@ -455,7 +455,7 @@ pub fn build(
         let summary = seed_by_months(app, &mut conn, template, volume, Some(&through), progress);
         let summary = summary.and_then(|s| {
             store::checkpoint(&conn)?;
-            conn.execute_batch("VACUUM;")?;
+            store::compact(&conn)?;
             Ok(s)
         });
         crate::pool::close(conn);

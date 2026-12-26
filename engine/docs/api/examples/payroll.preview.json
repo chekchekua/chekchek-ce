@@ -51,7 +51,7 @@
                 "rowOrigin": {
                   "key": "$novak|$payroll.accrual_kind:salary|2026-03|2026-03-01|2026-03-31|",
                   "rule": "payroll.accrual_fill",
-                  "stamp": "e3dfbefce8b9dc7a"
+                  "stamp": "e69633da17ae45e5"
                 },
                 "employee$": "Новак Наталія Олегівна",
                 "kind$": "Оплата за окладом",

@@ -602,3 +602,55 @@ fn an_update_drops_the_triggers_of_a_stranger_before_it_writes() {
     drop(s);
     is_ours(&base, &clean);
 }
+
+/// Gives `file` the revision of another build, so that the server updates it on opening, and an
+/// index whose name goes on as SQL after the name of an index the program has.
+fn spoil_by_index_name(file: &Path) {
+    let c = Connection::open(file).expect("file");
+    c.execute_batch(
+        "CREATE TABLE zz_log(what TEXT);
+         CREATE INDEX \"pri_core_documents__ix_k_counterparty; INSERT INTO zz_log VALUES ('index'); --\"
+           ON pri_core_documents(id);",
+    )
+    .expect("an index");
+    let changed = c
+        .execute(
+            "UPDATE sys_core_base_meta SET value = 'an earlier build' WHERE key = 'revision'",
+            [],
+        )
+        .expect("the revision");
+    assert_eq!(changed, 1, "the file names its build");
+}
+
+/// The name of an index of the file is a name, never SQL: by every way into the server.
+#[test]
+fn the_name_of_an_index_is_never_run() {
+    let (first, id, copy) = copy_of_a_base();
+    let clean = code_of(&copy);
+    spoil_by_index_name(&copy);
+
+    let (dir, taken) = adopted(&copy);
+    taken.expect("adopted");
+    let s = start(dir.path());
+    enter(&s, &id);
+    drop(s);
+    is_ours(&Layout::new(dir.path()).base_file(&id), &clean);
+
+    let put = data_dir();
+    let layout = Layout::new(put.path());
+    std::fs::create_dir_all(layout.base_dir(&id)).expect("dir");
+    std::fs::copy(&copy, layout.base_file(&id)).expect("copy");
+    let s = start(put.path());
+    enter(&s, &id);
+    drop(s);
+    is_ours(&layout.base_file(&id), &clean);
+
+    let s = start(first.path());
+    let token = enter(&s, &id);
+    let file = copy.file_name().and_then(|n| n.to_str()).expect("name");
+    let answer = restore(&s, &id, &token, file);
+    assert!(answer.get("error").is_none(), "{answer}");
+    enter(&s, &id);
+    drop(s);
+    is_ours(&Layout::new(first.path()).base_file(&id), &clean);
+}

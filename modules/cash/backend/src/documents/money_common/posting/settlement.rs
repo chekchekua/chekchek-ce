@@ -125,6 +125,31 @@ fn other_debtors_debt(
     })
 }
 
+/// The balance under a contract just before the money, whose VAT the money settles.
+enum Open {
+    /// One balance: a contract that keeps none by an invoice, or a supplier's. Its hryvnias and the
+    /// VAT inside them.
+    Contract { uah: Amount, vat: Amount },
+    /// The balances by invoice and the deal of the money. Money that names no invoice settles the
+    /// debts of every deal, each with its own VAT; an advance of another deal does not lower it.
+    Deals(settlements::KeyedBalances, settlements::DealKey),
+}
+
+impl Open {
+    /// What the money of the deal `invoice` of a buyer finds open: without a balance by an invoice,
+    /// money that names none settles the contract as a whole.
+    fn of(keyed: settlements::KeyedBalances, invoice: settlements::DealKey) -> Open {
+        if invoice != settlements::DealKey::Contract || !keyed.is_plain() {
+            return Open::Deals(keyed, invoice);
+        }
+        let whole = keyed.register();
+        Open::Contract {
+            uah: whole.amount,
+            vat: whole.vat,
+        }
+    }
+}
+
 /// The VAT a payment or a refund moves in the settlements of its contract. The part that settles
 /// the open balance takes out the VAT inside that balance in proportion to the part settled
 /// (`engine::settlements::Balance::vat_share`). Only the rest, a new advance (or a new debt of a
@@ -145,17 +170,22 @@ fn settled_vat(
     doc: &Document,
     goods: Option<&PaidGoods>,
     op: Op,
-    (amount, balance_vat): (Amount, Amount),
-    (covered, rest): (Amount, Amount),
+    open: &Open,
+    (covered, rest): ((Amount, CurAmount), Amount),
     vat: Amount,
     total: Amount,
 ) -> Result<Amount> {
-    // A payment settles the debt (a positive balance), a refund the advance (a negative one).
-    let open = settlements::Balance::uah(amount).with_vat(balance_vat);
-    let covered = if op.is_refund() {
-        open.advance_vat_share(covered)
-    } else {
-        open.debt_vat_share(covered)
+    let covered = match open {
+        // A payment settles the debt (a positive balance), a refund the advance (a negative one).
+        Open::Contract { uah, vat } => {
+            let open = settlements::Balance::uah(*uah).with_vat(*vat);
+            if op.is_refund() {
+                open.advance_vat_share(covered.0)
+            } else {
+                open.debt_vat_share(covered.0)
+            }
+        }
+        Open::Deals(balances, deal) => balances.settled_vat(*deal, op.is_refund(), covered.1),
     };
     let rest = advance_vat(rates, doc, goods, vat, rest, total)?;
     Ok(covered + rest)
@@ -264,64 +294,57 @@ pub(super) fn payment(
             return demanded_refund(i, settlements, fx_at, plan, (cp, contract), owed);
         }
     }
-    let balance = settlements(&settlements::filter(cp, contract, side))?;
-    // A buyer's money that refers to an invoice for payment settles the balance of that invoice
-    // (the debt of its supplies, the rest its advance), not the other deals of the contract
-    // (`engine::settlements::invoice`).
-    let invoice = match side {
-        Side::Customer => settlements::invoice_key(ctx, doc, cp_ref)?,
-        Side::Supplier => settlements::DealKey::Contract,
-    };
-    let keyed = match invoice {
-        settlements::DealKey::Contract => None,
-        settlements::DealKey::Unassigned | settlements::DealKey::Invoice(_) => {
-            Some(settlements::KeyedBalances::read(
-                ctx,
-                &doc.org,
-                (cp_ref, contract_ref, side),
-                balance_at,
-                Some(AnyDocRef(doc.id)),
-            )?)
-        }
-    };
-    let view = keyed.as_ref().and_then(|k| k.view(invoice));
-    // The balance whose VAT the money settles: for a payment, the debt of its invoice; for a
-    // refund, the advance it returns (the invoice's and the money paid without one).
-    let (balance_uah, balance_vat) = match &keyed {
-        Some(k) if op.is_refund() => {
-            let (uah, vat) = k.reached_advance(invoice);
-            (-uah, -vat)
-        }
-        Some(k) => {
-            let own = k.part(invoice.own());
-            (own.uah, own.vat)
-        }
-        None => (
-            balance.amount(SettlementRecord::F.amount.name())?,
-            balance.amount(SettlementRecord::F.vat_amount.name())?,
-        ),
-    };
     // The split follows where the balance lies in the ledger: an overpayment entered on credit 361
     // (debit 631) is settled on that account, not on the advance account, so its refund is Дт 361
     // Кт 311 (Дт 311 Кт 631).
-    let parts = match view {
-        Some(v) => v,
-        None => settlements::with_ledger(
+    let in_ledger = |whole| {
+        settlements::with_ledger(
             ctx,
             &doc.org,
             doc.date,
             side,
             cp_ref,
             contract_ref,
-            settlements::Balance::of_register(
-                balance.amount(SettlementRecord::F.amount.name())?,
-                CurAmount::new(
-                    balance.amount(SettlementRecord::F.cur_amount.name())?,
-                    engine::fx::contract_currency_strict(ctx, contract_ref)?,
-                ),
-            ),
+            whole,
             balance_at,
-        )?,
+        )
+    };
+    // A buyer's money that refers to an invoice for payment settles the balance of that invoice
+    // (the debt of its supplies, the rest its advance), not the other deals of the contract
+    // (`engine::settlements::invoice`).
+    let (invoice, open_balance, parts) = match side {
+        Side::Customer => {
+            let invoice = settlements::invoice_key(ctx, doc, cp_ref)?;
+            let keyed = settlements::KeyedBalances::read(
+                ctx,
+                &doc.org,
+                (cp_ref, contract_ref, side),
+                balance_at,
+                Some(AnyDocRef(doc.id)),
+            )?;
+            let parts = keyed.settled(invoice, in_ledger)?;
+            (invoice, Open::of(keyed, invoice), parts)
+        }
+        Side::Supplier => {
+            let row = settlements(&settlements::filter(cp, contract, side))?;
+            let f = SettlementRecord::F;
+            let uah = row.amount(f.amount.name())?;
+            let cur = CurAmount::new(
+                row.amount(f.cur_amount.name())?,
+                engine::fx::contract_currency_strict(ctx, contract_ref)?,
+            );
+            let open = Open::Contract {
+                uah,
+                vat: row.amount(f.vat_amount.name())?,
+            };
+            let parts = in_ledger(settlements::Balance::of_register(uah, cur))?;
+            (settlements::DealKey::Contract, open, parts)
+        }
+    };
+    // The advance of the register that a refund returns, in hryvnias.
+    let register_advance = match &open_balance {
+        Open::Deals(k, invoice) => k.reached_advance(*invoice).0,
+        Open::Contract { uah, .. } => -*uah,
     };
     // In the currency of the contract or in hryvnias (one currency with the money: `foreign`).
     let (debt_now, advance_now) = if foreign {
@@ -557,8 +580,8 @@ pub(super) fn payment(
         doc,
         goods.as_ref(),
         op,
-        (balance_uah, balance_vat),
-        (covered_base, split.rest.uah()),
+        &open_balance,
+        ((covered_base, split.covered.cur()), split.rest.uah()),
         vat,
         vat_base,
     )?;
@@ -636,7 +659,7 @@ pub(super) fn payment(
                 contract_ref,
                 at,
             )?,
-            None => -balance_uah,
+            None => register_advance,
         };
         fx = fx_settlement::advance_refund_difference(
             side,

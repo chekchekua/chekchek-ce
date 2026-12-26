@@ -133,6 +133,41 @@ void main() {
       expect(message, 'Файл «Договір.pdf» відкрито в новій вкладці');
     });
 
+    // A `blob:` page is of the program's address: its script would read the
+    // token of the session.
+    test('a page or an XML document is shown as text, never run', () async {
+      for (final type in [
+        'text/html',
+        'application/xhtml+xml',
+        'application/xml',
+        'text/XML; charset=utf-8',
+        'image/svg+xml',
+        'text/javascript',
+        '',
+      ]) {
+        final tab = FakeFileBrowser();
+        await files(tab, AppWindow.desktopTab).open('a', bytes, type);
+        final app = FakeFileBrowser();
+        await files(app, iosApp).save('a', bytes, type);
+        for (final browser in [tab, app]) {
+          expect(
+            browser.types.values.single,
+            'text/plain;charset=utf-8',
+            reason: type,
+          );
+        }
+      }
+      for (final type in [
+        'application/pdf',
+        'image/png',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ]) {
+        final browser = FakeFileBrowser();
+        await files(browser, AppWindow.desktopTab).open('a', bytes, type);
+        expect(browser.types.values.single, type);
+      }
+    });
+
     test('a desktop browser that blocked the tab says so, as before', () async {
       final browser = FakeFileBrowser()..allowTabs = false;
       final message = await files(

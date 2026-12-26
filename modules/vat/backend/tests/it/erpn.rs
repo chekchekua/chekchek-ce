@@ -930,9 +930,7 @@ fn two_connections_lose_no_state_of_erpn() {
     let second = draft(&mut w, "4");
     let dir = tempfile::tempdir().expect("a temp dir in $TMPDIR");
     let path = dir.path().join("base.db");
-    w.t.conn
-        .execute("VACUUM INTO ?1", [path.to_str().expect("a path")])
-        .expect("the base in a file");
+    engine::testing::copy_base(&w.t.conn, &path);
     let app = w.t.app.clone();
     let mut a = app.open(&path).expect("the first connection");
     let mut b = app.open(&path).expect("the second connection");

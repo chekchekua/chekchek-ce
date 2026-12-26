@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::config::DbConfig;
 use rusqlite::functions::{Context, FunctionFlags};
+use rusqlite::limits::Limit;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 
@@ -157,6 +158,7 @@ fn configure(conn: &Connection, profile: Profile, file: bool) -> Result<()> {
             conn.query_row(&format!("PRAGMA mmap_size={MMAP_SIZE}"), [], |r| r.get(0))?;
     }
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;")?;
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     // The reads of the engine are `prepare_cached`: posting one document runs some hundred distinct
     // statements, the default of 16 would evict them all.
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
@@ -167,6 +169,20 @@ fn configure(conn: &Connection, profile: Profile, file: bool) -> Result<()> {
         conn.execute_batch(QUERY_ONLY_ON)?;
     }
     Ok(())
+}
+
+/// Runs `f`, a `VACUUM`, on `conn`. A connection of the program has one database: no statement may
+/// attach another file ([`configure`] sets the limit to 0), so SQL that got into a query from
+/// outside reaches neither the other databases of the server nor a new file. `VACUUM` attaches its
+/// target itself, so it alone gets a place for one.
+pub(crate) fn vacuuming<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let before = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)?;
+    let done = f(conn);
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, before)?;
+    done
 }
 
 /// What every connection gets after its pragmas: the statement profile, the identity and the commit
@@ -419,6 +435,7 @@ pub fn without_triggers<R>(conn: &Connection, f: impl FnOnce() -> R) -> Result<R
 /// Writes the format epoch of a new database (`PRAGMA user_version`): the migration runner writes
 /// it and `crate::check_format` reads it.
 pub fn set_user_version(conn: &Connection, version: i64) -> Result<()> {
+    // sql-text: a number
     conn.execute_batch(&format!("PRAGMA user_version = {version}"))?;
     Ok(())
 }
@@ -445,6 +462,7 @@ pub fn set_synchronous_off(conn: &Connection) -> Result<()> {
 /// transaction keeps its changed pages in memory instead of the WAL (the scratch database of
 /// `ledgerd demo-image build`).
 pub fn set_cache_size(conn: &Connection, kib: u32) -> Result<()> {
+    // sql-text: a number
     conn.execute_batch(&format!("PRAGMA cache_size=-{kib};"))?;
     Ok(())
 }
@@ -468,6 +486,43 @@ pub fn is_query_only(conn: &Connection) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// SQL that got into a statement reaches no other file: no connection of the program attaches
+    /// one, and a copy of the database, which attaches its target, still works and leaves it so.
+    #[test]
+    fn no_connection_attaches_another_database() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("base.db");
+        let options = OpenOptions::default();
+        for profile in [
+            Profile::Writer(options),
+            Profile::Reader(options),
+            Profile::Copy,
+            Profile::Inspect(std::time::Duration::ZERO),
+            Profile::Catalog(options),
+            Profile::DemoBuild,
+        ] {
+            let c = open(&file, profile).expect("open");
+            let other = dir.path().join("other.db");
+            let attach = |c: &Connection| {
+                c.execute(
+                    "ATTACH DATABASE ?1 AS z",
+                    [other.to_string_lossy().as_ref()],
+                )
+            };
+            attach(&c).expect_err("attached");
+            if matches!(profile, Profile::Reader(_)) {
+                // a reader writes nothing (`query_only`), not even a copy
+                continue;
+            }
+            let copy = dir.path().join("copy.db");
+            crate::copy_into(&c, &copy).unwrap_or_else(|e| panic!("{profile:?}: {e}"));
+            std::fs::remove_file(&copy).expect("the copy");
+            attach(&c).expect_err("attached after a copy");
+            assert!(!other.exists(), "{profile:?}");
+        }
+        let c = open(&file, Profile::DemoBuild).expect("open");
+        crate::compact(&c).expect("compact");
+    }
 
     #[test]
     fn a_replace_of_a_row_a_guard_keeps_is_refused() {

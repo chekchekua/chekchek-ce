@@ -15,19 +15,23 @@
 //! | `NONE` | — | — (the closing control warns) |
 //!
 //! **What was not paid for.** The event `PAYABLE_WRITE_OFF` of `vat_events` («Ручна операція»)
-//! names the contract and the amount. The payments settle the oldest tax invoices of the
-//! contract, so the debt before the write-off is of its latest ones; the write-off takes the oldest
-//! of them — their limitation period passes first (unverified: the norm names no order). Of
-//! the VAT of the part of an invoice the liabilities of п. 198.5, 199.1 ПКУ charged on it at the
+//! names the contract and the amount. The payments settle the oldest supplies of the contract, so
+//! the debt before the write-off is of its latest ones; the write-off takes the oldest of them —
+//! their limitation period passes first (unverified: the norm names no order). The credit is that
+//! of the tax invoices of these supplies alone ([`supplies`]): a supply without a registered tax
+//! invoice bore none, whatever the other invoices of the contract are (п. 198.6 ПКУ). Of the VAT of
+//! the part of an invoice the liabilities of п. 198.5, 199.1 ПКУ charged on it at the
 //! purchase are left out: the credit was compensated already (Порядок № 1307 п. 11 — goods «за
 //! якими не були нараховані податкові зобов'язання»; unverified). A part of the debt without a
 //! registered tax invoice bore no credit.
 
 use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
 use engine::prelude::*;
+use engine::rule_start::acts_on;
 use engine::settlements::Side;
 use engine::typed::{AnyDocRef, Ref, RegisterRecord};
 
+use self::supplies::{Credit, Invoice};
 use super::line15::SelfInvoiced;
 use crate::domain::rows::sums_by_rate;
 use crate::invoices::documents::incoming_tax_invoice::{
@@ -35,8 +39,11 @@ use crate::invoices::documents::incoming_tax_invoice::{
 };
 use crate::invoices::documents::rows::ROWS;
 use crate::invoices::queries::first_event::{ContractKey, EVENTS};
+use crate::model::changed_rules::WRITE_OFF_BY_SUPPLIES;
 use crate::model::policy::{PayableWriteOff, VatPolicy};
 use crate::vat_return::documents::share_recalc;
+
+mod supplies;
 
 /// A write-off of the payable of a contract by a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,27 +225,36 @@ fn parts(
         Side::Supplier,
     )?
     .debt();
-    let mut invoices: Vec<(Date, Document, Amount)> = Vec::new();
+    let mut invoices: Vec<Invoice> = Vec::new();
     for doc in registrations_of_contract(ctx, org, key, moment.date)? {
         let left = unadjusted(ctx, &doc, moment.date)?.gross;
         if left.is_positive() {
-            invoices.push((drawn_on(&doc)?, doc, left));
+            invoices.push(Invoice {
+                drawn: drawn_on(&doc)?,
+                doc,
+                left,
+            });
         }
     }
-    invoices.sort_by_key(|(drawn, doc, _)| (*drawn, doc.moment()));
-    let unpaid = unpaid_written_off(
-        &invoices
-            .iter()
-            .map(|(_, _, left)| *left)
-            .collect::<Vec<_>>(),
-        debt,
-        gross,
-    );
+    invoices.sort_by_key(|i| (i.drawn, i.doc.moment()));
+    let credits = if acts_on(ctx, org, &WRITE_OFF_BY_SUPPLIES, moment.date)? {
+        supplies::credits(ctx, org, (counterparty, contract), moment, invoices)?
+    } else {
+        invoices
+            .into_iter()
+            .map(|i| Credit {
+                left: i.left,
+                invoice: Some(i.doc),
+            })
+            .collect()
+    };
+    let lefts: Vec<Amount> = credits.iter().map(|c| c.left).collect();
+    let unpaid = unpaid_written_off(&lefts, debt, gross);
     let mut out = Vec::new();
-    for ((_, doc, _), part) in invoices.iter().zip(unpaid) {
-        if !part.is_positive() {
+    for (credit, part) in credits.iter().zip(unpaid) {
+        let Some(doc) = credit.invoice.as_ref().filter(|_| part.is_positive()) else {
             continue;
-        }
+        };
         let (mut base, mut vat) = (Amount::ZERO, Amount::ZERO);
         for s in sums_by_rate(doc.rows(ROWS))?.values() {
             base += s.base;
@@ -292,8 +308,8 @@ fn compensated(ctx: &dyn PostingReads, doc: &Id) -> Result<Amount> {
     Ok(out)
 }
 
-/// The part of the write-off `gross` on every tax invoice of `left` (the oldest first, with VAT):
-/// the debt is of the latest invoices, the write-off takes the oldest of the unpaid parts.
+/// The part of the write-off `gross` on every part of the supplies `left` (the oldest first, with
+/// VAT): the debt is of the latest ones, the write-off takes the oldest of the unpaid parts.
 fn unpaid_written_off(left: &[Amount], debt: Amount, gross: Amount) -> Vec<Amount> {
     let mut unpaid = vec![Amount::ZERO; left.len()];
     let mut rest = debt;
@@ -302,7 +318,7 @@ fn unpaid_written_off(left: &[Amount], debt: Amount, gross: Amount) -> Vec<Amoun
         unpaid[i] = take;
         rest -= take;
     }
-    // The debt above the registered tax invoices bore no credit: it is the oldest.
+    // The debt above the parts bore no credit: it is the oldest.
     let mut want = (gross - rest).max_of(Amount::ZERO);
     for u in &mut unpaid {
         let take = (*u).min_of(want);

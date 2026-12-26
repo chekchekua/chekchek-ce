@@ -767,6 +767,7 @@ impl<'a> WriteCtx<'a> {
         // The deltas of the folds noted before the scope are kept by the tables, so a rollback of
         // the scope drops just the buffer (`ledger::folds`).
         crate::platform::ledger::folds::flush(self.conn())?;
+        // sql-text: the name is made above of a constant and a depth
         self.conn().execute_batch(&format!("SAVEPOINT {name}"))?;
         self.savepoint_depth += 1;
         let conn = self.conn();
@@ -921,6 +922,7 @@ impl Savepoint<'_, '_> {
         // buffer), so it is discarded with the rollback (lint `fold-savepoints`).
         crate::platform::ledger::folds::forget(conn);
         self.ctx.restore(marks);
+        // sql-text: the name `open_scope` made of a constant and a depth
         let back = conn.execute_batch(&format!("ROLLBACK TO {name}"));
         mark.discard_since(conn);
         self.no_commit = None;

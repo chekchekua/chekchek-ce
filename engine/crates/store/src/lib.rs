@@ -564,7 +564,7 @@ pub fn backup_into(conn: &Connection, target: &Path) -> Result<()> {
     // cannot be removed, that is the error to report.
     remove_partial(&partial)?;
     let text = partial.to_string_lossy().into_owned();
-    if let Err(e) = conn.execute("VACUUM INTO ?1", [&text]) {
+    if let Err(e) = profile::vacuuming(conn, |c| c.execute("VACUUM INTO ?1", [&text])) {
         discard_partial(&partial);
         return Err(e.into());
     }
@@ -831,7 +831,15 @@ pub fn last_insert_id(conn: &Connection) -> i64 {
 /// Writes a consistent copy of the database of `conn` to the new file `target` (`VACUUM INTO`)
 /// directly: no temporary name and no check that the file is free ([`backup_into`] does both).
 pub fn copy_into(conn: &Connection, target: &Path) -> Result<()> {
-    conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
+    profile::vacuuming(conn, |c| {
+        c.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])
+    })?;
+    Ok(())
+}
+
+/// Rebuilds the database file of `conn` without its free pages (`VACUUM`).
+pub fn compact(conn: &Connection) -> Result<()> {
+    profile::vacuuming(conn, |c| c.execute_batch("VACUUM;"))?;
     Ok(())
 }
 

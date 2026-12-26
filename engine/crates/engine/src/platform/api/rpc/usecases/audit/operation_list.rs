@@ -54,7 +54,7 @@ fn scope_access(
         params
             .get(k)
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(crate::platform::api::access::check::trimmed)
             .filter(|s| !s.is_empty())
     };
     match (text("entity"), text("entityId")) {

@@ -534,17 +534,24 @@ impl Invariant for FxSettlementFirstEventRate {
             let Some(rate) = rate_of(ctx, &currency, date)? else {
                 continue;
             };
-            // The advance of the contract before the document is a negative balance.
-            let before = ctx.read.balance_total(
+            // The advance before the document is a negative balance of the deal of the movement (by
+            // the invoice for payment, `settlements::invoice`: a document moves every deal it
+            // settles separately, and an advance of another deal is not taken).
+            let invoice = crate::accounting::settlements::invoice::dim();
+            let deal = m.row.dim_id(invoice)?;
+            let (mut adv_uah, mut adv_cur) = (Amount::ZERO, Amount::ZERO);
+            for before in ctx.read.balance(
                 REGISTER,
                 &doc.org,
                 MomentBound::Before(m.moment),
                 &filter(cp, contract, side),
-            )?;
-            let (adv_uah, adv_cur) = (
-                (-before.amount(S.amount.name())?).max_of(Amount::ZERO),
-                (-before.amount(S.cur_amount.name())?).max_of(Amount::ZERO),
-            );
+                &[invoice],
+            )? {
+                if before.dim_id(invoice)? == deal {
+                    adv_uah += (-before.amount(S.amount.name())?).max_of(Amount::ZERO);
+                    adv_cur += (-before.amount(S.cur_amount.name())?).max_of(Amount::ZERO);
+                }
+            }
             let advanced_cur = adv_cur.min_of(cur);
             let advanced_uah = if !adv_cur.is_positive() {
                 Amount::ZERO

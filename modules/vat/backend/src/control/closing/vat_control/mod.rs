@@ -22,7 +22,7 @@ use crate::invoices::registers::erpn::simulator::{issued_documents, status_line}
 use crate::invoices::registers::erpn::{self, ErpnStatus, Submitted};
 use crate::model::rates::{money, ua_date};
 use crate::rules::notices::VatNotice;
-use crate::vat_return::queries::declaration::line15::{Decrease, InvoiceTerm};
+use crate::vat_return::queries::declaration::line15::{self, Decrease, InvoiceTerm};
 use engine::notice::Notice;
 
 /// Diagnostics of the VAT controls for a period as of `today`.
@@ -326,6 +326,11 @@ pub fn diagnostics(
             ))),
         );
     }
+    out.extend(
+        line15::former_rule_in_closing(ctx, org, period)?
+            .into_iter()
+            .map(Diagnostic::from),
+    );
     out.extend(written_off);
     out.extend(extra);
     out.extend(filed_differs(ctx, org, period)?);

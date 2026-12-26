@@ -8,7 +8,8 @@
 //! **What is a site.** In the production code (outside `#[cfg(test)]`) of `engine`, `mod-*`,
 //! `print`, `regforms`, `report-builder`, `server` and `store`, a string literal shaped like SQL
 //! ([`is_sql_shaped`]: an upper-case SQL keyword as a whole word (`SELECT`, `FROM`, `WHERE`,
-//! `JOIN`, `ORDER BY`, `AND`, `IS NULL`, `CASE WHEN`, …), a JSON function of SQLite, a placeholder
+//! `JOIN`, `ORDER BY`, `AND`, `IS NULL`, `CASE WHEN`, …; also those of a change of the schema or of
+//! the connection: `DROP INDEX`, `ALTER TABLE`, `PRAGMA`, `SAVEPOINT`, …), a JSON function of SQLite, a placeholder
 //! `?{…}` or a numbered register column `d{…}` / `r{…}`) that is the template of `format!` /
 //! `format_args!` / `write!` / `writeln!`; a template that writes into a SQL buffer (a variable
 //! given SQL text in the same function), and an argument of `push_str` / `+=` into such a buffer.
@@ -84,6 +85,20 @@ const PHRASES: &[&str] = &[
     "LEFT JOIN",
     "SELECT DISTINCT",
     "UNION ALL",
+    "DROP INDEX",
+    "DROP TABLE",
+    "DROP TRIGGER",
+    "DROP VIEW",
+    "ALTER TABLE",
+    "CREATE TABLE",
+    "CREATE INDEX",
+    "CREATE UNIQUE INDEX",
+    "CREATE TRIGGER",
+    "CREATE VIEW",
+    "ATTACH DATABASE",
+    "PRAGMA",
+    "SAVEPOINT",
+    "ROLLBACK TO",
 ];
 
 /// Functions of SQLite that make a text SQL in any case.
@@ -1659,6 +1674,9 @@ mod tests {
         assert!(is_sql_shaped("({e} AND {v})"));
         assert!(is_sql_shaped("d{col} = ?{}"));
         assert!(is_sql_shaped("SUM(sign * r{i})"));
+        assert!(is_sql_shaped("DROP INDEX {name}"));
+        assert!(is_sql_shaped("ALTER TABLE \"{old}\" RENAME TO {new}"));
+        assert!(is_sql_shaped("SAVEPOINT {name}"));
         assert!(!is_sql_shaped("Документ «{n}» від {d}"));
         assert!(!is_sql_shaped("{a}d{b}"));
         assert!(!is_sql_shaped("рядок {n}: IN"));

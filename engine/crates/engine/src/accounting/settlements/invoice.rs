@@ -436,6 +436,37 @@ impl KeyedBalances {
         .with_vat(vat)
     }
 
+    /// The register balance of the contract as a whole: the sum of the keys, without its parts in the
+    /// ledger. The caller that has the balances by invoice takes it from here instead of reading the
+    /// same movements again.
+    pub fn register(&self) -> Balance {
+        // Every part is in the currency of the contract, so the numbers add up.
+        let (uah, cur, vat) = self.keys.iter().fold(
+            (Amount::ZERO, Amount::ZERO, Amount::ZERO),
+            |(uah, cur, vat), (_, p)| (uah + p.uah, cur + p.cur.amount(), vat + p.vat),
+        );
+        Balance::of_register(uah, CurAmount::new(cur, self.currency)).with_vat(vat)
+    }
+
+    /// The balance that a document of the deal `key` settles, with its parts in the ledger. A deal
+    /// with an advance takes from the advance account no more than lies there
+    /// ([`Balance::held_in`]); a document of [`DealKey::Contract`] settles the contract as a whole
+    /// where its ledger keeps it. `whole` reads the parts of the contract in the ledger
+    /// (`super::with_ledger`) and is called only when they matter.
+    pub fn settled(
+        &self,
+        key: DealKey,
+        whole: impl FnOnce(Balance) -> Result<Balance>,
+    ) -> Result<Balance> {
+        match self.view(key) {
+            Some(deal) if deal.ledger_split_cur().1.is_positive() => {
+                Ok(deal.held_in(&whole(self.register())?))
+            }
+            Some(deal) => Ok(deal),
+            None => whole(self.register()),
+        }
+    }
+
     /// Returns the advance that a supply of the invoice `key` takes and its VAT (positive): the
     /// advance of the invoice plus the money paid without an invoice ([`KeyedBalances::view`]).
     pub fn reached_advance(&self, key: DealKey) -> (Amount, Amount) {
@@ -449,6 +480,25 @@ impl KeyedBalances {
             }
         }
         out
+    }
+
+    /// Returns the VAT inside what a document with the invoice `key` settles by `amount` (in the
+    /// currency of the contract, positive): the VAT of the advances that a refund returns (`up`),
+    /// or of the debts that a payment closes, key by key in the order of
+    /// [`KeyedBalances::allocate`]. An advance of one deal takes nothing from the VAT of the debt
+    /// of another.
+    pub fn settled_vat(&self, key: DealKey, up: bool, amount: CurAmount) -> Amount {
+        let mut rest = amount.amount();
+        let mut vat = Amount::ZERO;
+        for k in key.reach(up, self.keys.iter().map(|(k, _)| *k)) {
+            let open = if up { self.part(k).neg() } else { self.part(k) };
+            let take = open.cur.amount().min_of(rest);
+            if take.is_positive() {
+                vat += open.share(CurAmount::new(take, self.currency)).vat;
+                rest -= take;
+            }
+        }
+        vat
     }
 
     /// Splits a movement `m` of a document with the invoice `key` into parts by key (signed as in
@@ -977,6 +1027,32 @@ mod tests {
         );
         assert_eq!(b.part(Some(x)), Part::zero(Currency::UAH));
         assert_eq!(b.part(None), part("1200"));
+    }
+
+    /// The debt of invoice № 2 (1 200,00 with VAT 200,00) beside an unused advance of invoice № 1
+    /// (240,00 with VAT 40,00): a payment without an invoice closes the whole VAT of the debt, not
+    /// the VAT of the balance of the contract, and a refund of the advance takes the VAT of the
+    /// advance. A part of the debt has its share of the VAT.
+    #[test]
+    fn the_vat_of_a_debt_is_not_reduced_by_an_advance_of_another_deal() {
+        let with_vat = |v: &str, vat: &str| Part {
+            vat: a(vat),
+            ..part(v)
+        };
+        let (x, y) = (Id::new(), Id::new());
+        let b = KeyedBalances {
+            currency: Currency::UAH,
+            keys: vec![
+                (Some(x), with_vat("-240", "-40")),
+                (Some(y), with_vat("1200", "200")),
+            ],
+        };
+        let vat = |key, up, v: &str| b.settled_vat(key, up, CurAmount::uah(a(v)));
+        assert_eq!(vat(DealKey::Contract, false, "1200"), a("200"));
+        assert_eq!(vat(DealKey::Contract, false, "600"), a("100"));
+        assert_eq!(vat(DealKey::Contract, false, "5000"), a("200"));
+        assert_eq!(vat(DealKey::Contract, true, "240"), a("40"));
+        assert_eq!(vat(DealKey::Invoice(x), false, "1200"), Amount::ZERO);
     }
 
     /// Money that does not say what it pays settles the debt without an invoice, then the invoice

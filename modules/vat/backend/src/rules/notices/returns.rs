@@ -69,6 +69,20 @@ engine::notices! {
             norm: NoticeNorm::law("Порядок № 21", "розд. V п. 4 пп. 3"),
             fix: Fix::Informational,
         },
+        /// Line 15 of a base of an earlier release, whose rule let a supply without a tax invoice make
+        /// up for the returned goods.
+        Line15FormerRule = "vat.line15_former_rule" => NoticeSpec {
+            label: "Рядок 15: попередня версія програми показувала іншу суму",
+            kind: NoticeKind::Warning,
+            condition: "Базу вела попередня версія програми; за договором є повернення, зниження \
+                        ціни чи повернення передоплати без зареєстрованого РК постачальника і \
+                        водночас поставка, аванс чи борг без зареєстрованої податкової накладної",
+            norm: NoticeNorm::law("ПКУ", "пп. «б» пп. 192.1.1, п. 50.1"),
+            fix: Fix::document(
+                "vat.correction",
+                "Звірте рядок 15; якщо декларацію вже подано, перевірте, чи потрібен уточнюючий розрахунок",
+            ),
+        },
         /// Line 15: a change of the nomenclature after an advance without the supplier's adjustment
         /// (a provisional decision).
         Line15Nomenclature = "vat.line15_nomenclature" => NoticeSpec {

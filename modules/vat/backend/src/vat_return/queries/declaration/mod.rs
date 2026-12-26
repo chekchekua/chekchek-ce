@@ -350,6 +350,7 @@ pub fn build_with(
     // ПКУ), the note names the invoice and the tax authority's position (тимчасово (б)).
     for p in &months {
         notes.extend(line15::late_invoice_notes(ctx, org, *p)?);
+        notes.extend(line15::former_rule_notes(ctx, org, *p)?);
     }
     // Д5 (the share of ст. 199 ПКУ) carries table 1 in December (and in the first period of
     // п. 199.3) and table 2 for the annual recalculation (п. 199.4, 199.5). The quarter of a ФОП

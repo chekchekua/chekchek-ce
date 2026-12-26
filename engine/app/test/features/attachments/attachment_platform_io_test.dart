@@ -40,20 +40,43 @@ void main() {
     expect(folder.listSync().map((f) => f.uri.pathSegments.last), ['$id.pdf']);
   });
 
-  test('a document keeps its extension for its program', () async {
-    final launched = <String>[];
-    await openWithSystem(
-      id,
-      'Звіт & план.DOCX',
-      pdf,
-      'application/octet-stream',
-      folder: folder,
-      launch: (path) async {
-        launched.add(path);
-        return true;
-      },
-    );
-    expect(launched.single, endsWith('$id.docx'));
+  // A database taken from a stranger may call anything a PDF.
+  test('the name never chooses the program that opens the file', () async {
+    for (final name in ['Договір.terminal', 'a.pyw', 'b.jnlp', 'c.docm', 'd']) {
+      final launched = <String>[];
+      await openWithSystem(
+        id,
+        name,
+        pdf,
+        'application/pdf',
+        folder: folder,
+        launch: (path) async {
+          launched.add(path);
+          return true;
+        },
+      );
+      expect(launched.single, endsWith('$id.pdf'), reason: name);
+    }
+  });
+
+  test('what is not a PDF is neither written nor opened', () async {
+    for (final content in ['<?xml version="1.0"?>', '%PD', '']) {
+      final launched = <String>[];
+      final message = await openWithSystem(
+        id,
+        'Договір.pdf',
+        Uint8List.fromList(content.codeUnits),
+        'application/pdf',
+        folder: folder,
+        launch: (path) async {
+          launched.add(path);
+          return true;
+        },
+      );
+      expect(launched, isEmpty, reason: content);
+      expect(message, contains('не PDF'));
+    }
+    expect(folder.listSync(), isEmpty);
   });
 
   test('a program is neither written nor started', () async {

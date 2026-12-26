@@ -658,7 +658,14 @@ pub fn rebuild_key(
         let expected = if s.keep_on_debt && m.is_negative() {
             m
         } else if let Some(l) = view.and_then(|v| v.ledger) {
-            // A document of an invoice takes the debt and the advance of its invoice.
+            // A document of an invoice takes the debt and the advance of its invoice, within what
+            // the advance account of the contract holds (`queries::document_balance`).
+            let l = l.held_in(super::LedgerParts {
+                debt_uah: ledger.debt_uah,
+                debt_cur: CurAmount::new(debt0, currency),
+                advance_uah: ledger.advance_uah,
+                advance_cur: CurAmount::new(advance0, currency),
+            });
             if foreign {
                 super::debt_change(l.debt_cur.amount(), l.advance_cur.amount(), m)
             } else {

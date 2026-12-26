@@ -2131,8 +2131,7 @@ fn every_role_sees_the_recipes_it_can_run() {
         )
         .unwrap();
         let path = scratch.join(format!("{}.db", g.demo));
-        conn.execute("VACUUM INTO ?1", [path.to_string_lossy().to_string()])
-            .unwrap();
+        store::copy_into(&conn, &path).unwrap();
         seeded.insert(g.demo.clone(), path);
     }
     let mut probe = app.open_in_memory().unwrap();

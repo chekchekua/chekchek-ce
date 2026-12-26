@@ -16,10 +16,11 @@ Widget? pdfFrame(Uint8List bytes, {Key? key}) => null;
 const externalPdfNote =
     'Настільна версія показує PDF програмою перегляду системи.';
 
-/// Writes [bytes] to `<id>.<extension>` ([tempFileName]: [name] is only shown)
-/// in the attachments' [privateTempFolder] and opens the file with the system's
-/// program for it. A program or a script ([isProgramFile]) is neither written
-/// nor started. The file is written without execute permission.
+/// Writes the PDF [bytes] to `<id>.pdf` ([tempFileName]) in the attachments'
+/// [privateTempFolder] and opens the file with the system's viewer. The [name]
+/// and the [mime] come from the database, which may be a stranger's: the name is
+/// only shown and never chooses the program, and content that is not a PDF is
+/// neither written nor opened. The file is written without execute permission.
 Future<String> openWithSystem(
   String id,
   String name,
@@ -31,13 +32,27 @@ Future<String> openWithSystem(
   if (isProgramFile(name)) {
     return '$programFileWarning. Збережіть файл кнопкою «Зберегти»';
   }
+  if (!_isPdf(bytes)) {
+    return 'Вміст файла «$name» — не PDF. Збережіть файл кнопкою «Зберегти»';
+  }
   final dir = folder ?? await privateTempFolder('files');
   final file = File(
-    '${dir.path}${Platform.pathSeparator}${tempFileName(id, name)}',
+    '${dir.path}${Platform.pathSeparator}${tempFileName(id, 'x.pdf')}',
   );
   await file.writeAsBytes(bytes, flush: true);
   if (await launch(file.path)) return 'Відкрито «$name»';
   return 'Файл збережено: ${file.path}. Відкрийте його програмою перегляду.';
+}
+
+/// Whether the content starts as a PDF does (the server checks an added file the
+/// same way).
+bool _isPdf(Uint8List bytes) {
+  const mark = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
+  if (bytes.length < mark.length) return false;
+  for (var i = 0; i < mark.length; i++) {
+    if (bytes[i] != mark[i]) return false;
+  }
+  return true;
 }
 
 /// Desktop: the window does not accept files from the file manager (Flutter has

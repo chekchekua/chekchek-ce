@@ -148,13 +148,16 @@ impl CostingRun<'_, '_, '_> {
                 Some(fixed) => (fixed.loss_account.clone(), fixed.loss_sub.clone()),
                 None => {
                     // Corrects the product of the issue: every unit of the lot takes its share.
+                    // The lot keeps the way of the correction: a product that comes back to the
+                    // item it was made of covers the shortage of its own material, and without the
+                    // way the correction would go round the ring forever.
                     let mut attrs = attr(COVER_TO, json!(by));
                     attrs[COVER_UNITS] = units(CoverUnits {
                         source: issue_ref(req),
                         positions: Positions::span(spec.qty),
                         keep: Positions::default(),
                         provisional: None,
-                        path: Vec::new(),
+                        path: c.path.clone(),
                         whole: true,
                         depth: c.depth,
                     })?;

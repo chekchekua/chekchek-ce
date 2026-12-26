@@ -161,10 +161,10 @@ fn wanted(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<Want> {
     let mut want = Want::new();
     for (period, r) in line15::contract_lines(ctx, org, key)? {
         if r.vat.is_positive()
-            && let Some(m) = r.moves.last()
+            && let Some(document) = r.document()
         {
             want.insert(
-                (m.recorder, STATEMENT_LINE),
+                (document, STATEMENT_LINE),
                 (
                     Moment::end_of(period.last_day()),
                     r.vat,

@@ -51,7 +51,8 @@ pub use kinds::{
 };
 pub use payments::{ContractSide, contract_side};
 pub use queries::{
-    EntrySide, Position, PositionPart, balance, balance_at, contracts_of, filter, key, with_ledger,
+    EntrySide, Position, PositionPart, balance, balance_at, contracts_of, document_balance, filter,
+    key, with_ledger,
 };
 pub use register::SettlementRecord;
 pub use register::{

@@ -278,6 +278,72 @@ async fn the_list_shows_the_data_directory_and_the_files_only_to_this_computer()
     assert_hides_the_paths(&listed, &["ТОВ «Гамма»"]);
 }
 
+/// What the upgrade of a database left or could not do quotes its data (organizations, amounts,
+/// titles of documents): only this computer and a session of that database read it; everyone else
+/// learns the state.
+#[tokio::test]
+async fn the_list_tells_why_an_upgrade_left_months_only_to_those_who_see_the_base() {
+    use server::upgrade::{BaseUpgrade, UpgradeState};
+    const SECRET: &str = "Після закриття рахунок 791 має сальдо 12 345,67";
+    let dir = data_dir();
+    let s = desktop(dir.path());
+    let (alfa, olena, beta, ivan) = two_bases(&s).await;
+    let mut left = BaseUpgrade::new(UpgradeState::Done, "Програма лишила місяці бухгалтерові");
+    left.left = vec![format!("ТОВ «Таємна», березень 2026: {SECRET}")];
+    left.reclosed = vec!["2026-02".into()];
+    s.services().upgrades.set(&alfa, left);
+    s.services().upgrades.set(
+        &beta,
+        BaseUpgrade::failed("Базу не оновлено", &engine::Error::business(SECRET)),
+    );
+    let of = |list: &Value, id: &str| -> Value {
+        let bases = list["bases"].as_array().unwrap();
+        bases.iter().find(|b| b["id"] == id).unwrap()["upgrade"].clone()
+    };
+
+    let here = result(call(&s, None, "infobase.list", json!({})).await);
+    let own = result(call_from(&s, FAR, Some(&olena), "infobase.list", json!({})).await);
+    for list in [&here, &own] {
+        assert!(
+            of(list, &alfa)["left"][0]
+                .as_str()
+                .unwrap()
+                .contains(SECRET),
+            "{list}"
+        );
+        assert_eq!(of(list, &alfa)["reclosed"], json!(["2026-02"]), "{list}");
+    }
+    assert!(
+        of(&here, &beta)["message"]
+            .as_str()
+            .unwrap()
+            .contains(SECRET),
+        "{here}"
+    );
+
+    let nobody = result(call_from(&s, FAR, None, "infobase.list", json!({})).await);
+    let other = result(call_from(&s, FAR, Some(&ivan), "infobase.list", json!({})).await);
+    for (list, id) in [
+        (&nobody, &alfa),
+        (&nobody, &beta),
+        (&other, &alfa),
+        (&own, &beta),
+    ] {
+        let shown = of(list, id);
+        let text = shown.to_string();
+        assert!(
+            !text.contains(SECRET) && !text.contains("Таємна"),
+            "{shown}"
+        );
+        assert!(
+            shown["state"].is_string() && shown.get("reclosed").is_none(),
+            "{shown}"
+        );
+        assert!(!shown["message"].as_str().unwrap().is_empty(), "{shown}");
+    }
+    assert_eq!(of(&nobody, &alfa)["left"].as_array().unwrap().len(), 1);
+}
+
 #[track_caller]
 fn assert_hides_the_paths(list: &Value, names: &[&str]) {
     assert!(list.get("dataDir").is_none(), "{list}");

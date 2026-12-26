@@ -165,6 +165,17 @@ impl PrintWorld {
     }
 }
 
+/// Frees the memoized results of Typst when a render ends: with a PDF, an error or a panic. Typst
+/// keeps them for the whole process, hundreds of megabytes after a large report, and frees them
+/// only when asked. The price: the same large report printed again is laid out again.
+struct FreedAtEnd;
+
+impl Drop for FreedAtEnd {
+    fn drop(&mut self) {
+        typst::comemo::evict(0);
+    }
+}
+
 /// Renders a print source to PDF. Template errors are internal errors (−32603) naming the file,
 /// line and column of the template.
 pub fn render(source: &PrintSource) -> Result<Rendered> {
@@ -188,6 +199,7 @@ pub fn render(source: &PrintSource) -> Result<Rendered> {
         })?),
         files,
     };
+    let _memory = FreedAtEnd;
     let Warned { output, warnings } = typst::compile::<PagedDocument>(&world);
     let warnings: Vec<String> = warnings
         .iter()
@@ -227,8 +239,6 @@ pub fn render(source: &PrintSource) -> Result<Rendered> {
             text.join("; ")
         ))
     })?;
-    // Drop memoized results of older compilations: a long-running server renders many forms.
-    typst::comemo::evict(10);
     Ok(Rendered {
         pages: document.pages().len(),
         pdf,

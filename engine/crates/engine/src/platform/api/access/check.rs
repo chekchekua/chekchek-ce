@@ -28,11 +28,19 @@ pub(crate) fn param<'v>(params: &'v Value, path: &str) -> Option<&'v Value> {
     (!v.is_null()).then_some(v)
 }
 
+/// A text of the params as an access check reads it, without the characters at its ends that the
+/// input rules or the parser of an identifier drop: the rules trim as JavaScript does (U+FEFF, not
+/// U+0085), Rust the other way round. The check drops both, so it never takes the name of an
+/// object for that of another one, unknown to it.
+pub(crate) fn trimmed(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 /// The string value of the param `path`, if it is one.
 fn text<'v>(params: &'v Value, path: &str) -> Option<&'v str> {
     param(params, path)
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(trimmed)
         .filter(|s| !s.is_empty())
 }
 
@@ -93,11 +101,11 @@ fn refuse_untyped_target(access: &Access, params: &Value) -> Result<()> {
 /// filters.
 fn codes(params: &Value, path: &str) -> Vec<String> {
     match param(params, path) {
-        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        Some(Value::String(s)) if !trimmed(s).is_empty() => vec![trimmed(s).to_string()],
         Some(Value::Array(items)) => items
             .iter()
             .filter_map(Value::as_str)
-            .map(str::trim)
+            .map(trimmed)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect(),
@@ -202,13 +210,11 @@ pub(crate) fn check_static(
             let row = cases.iter().find(|(v, _)| *v == value);
             let perms: Vec<PermCode> = match row {
                 Some((_, perms)) => perms.iter().map(|p| p.code()).collect(),
-                // An absent parameter matches no row, so require every row; an unknown value is
-                // left to validation.
-                None if value.is_none() => cases
+                // An absent parameter and an unknown value match no row, so require every row.
+                None => cases
                     .iter()
                     .flat_map(|(_, perms)| perms.iter().map(|p| p.code()))
                     .collect(),
-                None => Vec::new(),
             };
             require_all(view, method, &perms)
         }
@@ -359,8 +365,8 @@ fn new_document_refs(
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |id: &Value, before: &[&Value]| {
-        if let Some(id) = id.as_str().map(str::trim).filter(|s| !s.is_empty())
-            && !before.iter().any(|b| b.as_str().map(str::trim) == Some(id))
+        if let Some(id) = id.as_str().map(trimmed).filter(|s| !s.is_empty())
+            && !before.iter().any(|b| b.as_str().map(trimmed) == Some(id))
             && !out.iter().any(|o| o == id)
         {
             out.push(id.to_string());
@@ -447,7 +453,7 @@ fn param_refs(ctx: &ReadCtx<'_>, params: &Value, names: &[&str]) -> Result<Vec<P
             _ => Vec::new(),
         };
         for id in ids {
-            let perm = match stored_object(ctx, id.trim())? {
+            let perm = match stored_object(ctx, trimmed(id))? {
                 Some(ObjectRef::Document(t)) => PermCode::document(&t, DocAction::Read),
                 Some(ObjectRef::Catalog(t)) => PermCode::catalog(&t, CatAction::Choose),
                 Some(ObjectRef::Report(_) | ObjectRef::Object(_)) | None => continue,
@@ -710,9 +716,10 @@ fn object_perms(
             }
         }
         Access::SelfOr(s, Subject::Via(p, lookup)) => {
+            // An object that the lookup does not find is not the caller's own, so it takes the
+            // permission too: the check never passes what it could not judge.
             if let Some(id) = text(params, p)
-                && let Some(user) = lookup(ctx, id)?
-                && user != ctx.actor().user_id
+                && lookup(ctx, id)? != Some(ctx.actor().user_id)
             {
                 perms.push(PermCode::special(s.code()));
             }

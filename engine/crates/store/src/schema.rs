@@ -441,6 +441,7 @@ impl Snapshot {
         let body: Vec<&str> = body.iter().map(|l| l.as_str()).collect();
         let suffix: Vec<&str> = suffix.iter().map(|l| l.as_str()).collect();
         let mut out = vec![format!(
+            // sql-text: the text of a release snapshot of the repository
             "CREATE TABLE {name} ({}){}",
             body.join(", "),
             if suffix.is_empty() {
@@ -640,6 +641,7 @@ pub fn changes(before: &Snapshot, tables: &[Table]) -> Result<Vec<String>, NotSi
                     "новий стовпець «{column}» з типовим значенням-виразом"
                 )));
             }
+            // sql-text: a declared table and its declared column
             out.push(format!("ALTER TABLE {name} ADD COLUMN {column}"));
         }
         let held: Vec<&Object> = before
@@ -654,6 +656,7 @@ pub fn changes(before: &Snapshot, tables: &[Table]) -> Result<Vec<String>, NotSi
             .collect();
         for o in &held {
             if !declared.iter().any(|(n, _)| *n == o.name) {
+                // sql-text: an index of a release snapshot of the repository
                 out.push(format!("DROP INDEX {}", o.name));
             }
         }
@@ -661,6 +664,7 @@ pub fn changes(before: &Snapshot, tables: &[Table]) -> Result<Vec<String>, NotSi
             match held.iter().find(|o| o.name == *ix) {
                 None => out.push(sql.clone()),
                 Some(o) if o.lines.first().map(String::as_str) != Some(normalize(sql).as_str()) => {
+                    // sql-text: a declared index
                     out.push(format!("DROP INDEX {ix}"));
                     out.push(sql.clone());
                 }

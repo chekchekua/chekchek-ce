@@ -42,42 +42,65 @@ pub fn key(
         .eq(f.side.name(), side.code())
 }
 
-/// The register balance of a contract just before the document being posted, with the parts
-/// of it on the debt and the advance accounts in the ledger ([`with_ledger`]).
+/// The register balance that the document being posted settles ([`document_balance`]).
 pub fn balance(
     ctx: &PostingCtx<'_>,
     counterparty: Ref<Counterparty>,
     contract: Ref<Contract>,
     side: Side,
 ) -> Result<Balance> {
-    // A buyer's document with an invoice for payment settles the balance of that invoice
-    // (`super::invoice`); the rest of the contract stays.
-    let deal_key = match side {
-        Side::Customer => super::invoice::invoice_key(ctx, ctx.doc(), counterparty)?,
+    document_balance(ctx, ctx.doc(), counterparty, contract, side)
+}
+
+/// The register balance that `doc` settles just before it, without its own movements, with the
+/// parts of it on the debt and the advance accounts in the ledger ([`with_ledger`]): the balance of
+/// the contract, or, for a buyer's document with an invoice for payment, the balance of that
+/// invoice (`super::invoice`; the rest of the contract stays). The form of a document and its
+/// posting read it here through bounded reads.
+pub fn document_balance(
+    reads: &dyn crate::posting::BoundedReads,
+    doc: &crate::document::Document,
+    counterparty: Ref<Counterparty>,
+    contract: Ref<Contract>,
+    side: Side,
+) -> Result<Balance> {
+    let before = MomentBound::Before(doc.moment());
+    let deal = match side {
+        Side::Customer => super::invoice::invoice_key(reads, doc, counterparty)?,
         Side::Supplier => super::invoice::DealKey::Contract,
     };
-    if deal_key != super::invoice::DealKey::Contract {
-        let keyed = super::invoice::KeyedBalances::read(
-            ctx,
-            &ctx.org(),
-            (counterparty, contract, side),
-            MomentBound::Before(ctx.moment()),
-            Some(crate::typed::AnyDocRef(ctx.doc().id)),
-        )?;
-        if let Some(view) = keyed.view(deal_key) {
-            return Ok(view);
-        }
+    if deal == super::invoice::DealKey::Contract {
+        let own = crate::registers::Exclude::recorder(doc.id);
+        return balance_at(
+            reads,
+            &doc.org,
+            doc.date,
+            before,
+            &own,
+            counterparty,
+            contract,
+            side,
+        );
     }
-    balance_at(
-        ctx,
-        &ctx.org(),
-        ctx.date(),
-        MomentBound::Before(ctx.moment()),
-        &ctx.exclude_self(),
-        counterparty,
-        contract,
-        side,
-    )
+    let keyed = super::invoice::KeyedBalances::read(
+        reads,
+        &doc.org,
+        (counterparty, contract, side),
+        before,
+        Some(crate::typed::AnyDocRef(doc.id)),
+    )?;
+    keyed.settled(deal, |whole| {
+        with_ledger(
+            reads,
+            &doc.org,
+            doc.date,
+            side,
+            counterparty,
+            contract,
+            whole,
+            before,
+        )
+    })
 }
 
 /// Like [`balance`], for an organization at a bound (`date` picks the policy of the accounts), with

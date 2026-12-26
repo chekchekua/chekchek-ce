@@ -119,3 +119,68 @@ fn the_pdf_title_is_the_caption_of_the_form_or_its_file_name() {
         Some("Звіт")
     );
 }
+
+/// A form of many pages; with `broken` its last block fails after the pages are laid out.
+const LARGE: &str = r#"#import "/lib.typ": *
+#let d = json("/data.json")
+#show: form.with(d.frame)
+#table(columns: 4, ..d.rows.flatten())
+#if d.broken { context panic("зламано") }
+"#;
+
+fn print_large(run: usize, broken: bool) {
+    let rows: Vec<[String; 4]> = (0..1500)
+        .map(|i| ["Рядок", "Товар", "Склад", "Сума"].map(|s| format!("{s} {run}-{i}")))
+        .collect();
+    let source = PrintSource::new(
+        LARGE,
+        json!({"frame": {"title": "Тест", "footer": "Тест", "watermark": null, "landscape": false},
+               "rows": rows, "broken": broken}),
+        "Великий звіт",
+    );
+    match print::render(&source) {
+        Ok(r) => assert!(!broken && r.pages > 20, "{} pages", r.pages),
+        Err(e) => assert!(broken && e.to_string().contains("зламано"), "{e}"),
+    }
+}
+
+/// The resident memory of the process, KiB; `None` outside Linux.
+fn held() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+    line.trim().strip_suffix("kB")?.trim().parse().ok()
+}
+
+/// A print leaves nothing of itself in the memory: after eight more prints of the same form, each
+/// with other rows, the process holds about what it held after the first one.
+fn prints_do_not_pile_up(broken: bool) {
+    let before = held();
+    print_large(0, broken);
+    let first = held();
+    (1..=8).for_each(|run| print_large(run, broken));
+    let last = held();
+    eprintln!("held before {before:?}, after the first {first:?}, after the last {last:?} KiB");
+    let (Some(before), Some(first), Some(last)) = (before, first, last) else {
+        return;
+    };
+    let (one, more) = (first.saturating_sub(before), last.saturating_sub(first));
+    assert!(more < one, "eight prints added {more} KiB, one took {one}");
+}
+
+#[test]
+fn repeated_prints_of_a_large_form_do_not_pile_up() {
+    engine::testing::in_own_process(
+        module_path!(),
+        "repeated_prints_of_a_large_form_do_not_pile_up",
+        || prints_do_not_pile_up(false),
+    );
+}
+
+#[test]
+fn failed_prints_of_a_large_form_do_not_pile_up() {
+    engine::testing::in_own_process(
+        module_path!(),
+        "failed_prints_of_a_large_form_do_not_pile_up",
+        || prints_do_not_pile_up(true),
+    );
+}

@@ -26,8 +26,9 @@
 //!   субрах. 371, 681; a debit 681 is a defect: a sale offset an advance the ledger kept on 361);
 //! * `engine.settlements_debt_advance_split` (state): the ledger splits the settlements of a
 //!   contract into the debt (361/362, 631/632) and the advance (681, 371) as the register says:
-//!   debt = max(register, 0), advance = max(−register, 0), or an overpayment kept on the debt
-//!   account (credit 361, debit 631). A debt and an advance left together under one contract are
+//!   debt = max(register, 0), advance = max(−register, 0) for every deal (a debt for one invoice
+//!   for payment and an advance for another stay side by side), or an overpayment kept on the debt
+//!   account (credit 361, debit 631). A debt and an advance left together under one deal are
 //!   shown apart in the balance sheet (НП(С)БО 1 розд. IV п. 3 абз. 2: згортання статей активів і
 //!   зобов'язань неприпустиме) until the advance is offset. The closing step «Контроль грошових
 //!   коштів і розрахунків» reports it through the registry (one check, one rule);
@@ -1001,9 +1002,43 @@ impl Invariant for AdvanceAccountsSign {
 
 // --- engine.settlements_debt_advance_split -------------------------------------------------------
 
-/// The balance of the register `settlements` by (counterparty, contract, side) as stored:
-/// (amount, currency amount); a key without movements or with a zero balance is absent.
-type RegisterBalances = BTreeMap<(String, String, String), (Amount, Amount)>;
+/// The balances of the register `settlements` by (counterparty, contract, side) as stored, one for
+/// each deal (by invoice for payment): (amount, currency amount); a key without movements or with a
+/// zero balance is absent.
+type RegisterBalances = BTreeMap<(String, String, String), Vec<(Amount, Amount)>>;
+
+/// The balance of a contract in the register: positive for a debt, negative for an advance.
+#[derive(Debug, Clone, Copy)]
+struct RegisterBalance {
+    uah: Amount,
+    /// In the currency of the contract.
+    cur: kernel::CurAmount,
+    /// The advances of its deals (by invoice for payment, `super::invoice`), positive. A debt of
+    /// one deal does not take the advance of another, so both stay in the ledger.
+    advances_uah: Amount,
+    advances_cur: kernel::CurAmount,
+}
+
+impl RegisterBalance {
+    /// The balance of a contract in `currency` with the balances `deals` of its deals.
+    fn of(deals: &[(Amount, Amount)], currency: kernel::Currency) -> RegisterBalance {
+        let cur = |v| kernel::CurAmount::new(v, currency);
+        let advance = |v: Amount| (-v).max_of(Amount::ZERO);
+        RegisterBalance {
+            uah: deals.iter().map(|(uah, _)| *uah).sum(),
+            cur: cur(deals.iter().map(|(_, cur)| *cur).sum()),
+            advances_uah: deals.iter().map(|(uah, _)| advance(*uah)).sum(),
+            advances_cur: cur(deals.iter().map(|(_, cur)| advance(*cur)).sum()),
+        }
+    }
+
+    /// Whether `debt` and `advance` on the accounts, whose difference is this balance, are a split
+    /// of it: the ledger may keep an advance beside a debt no larger than the advances of the
+    /// deals.
+    fn is_split(debt: Amount, advance: Amount, advances: Amount) -> bool {
+        !debt.is_negative() && !advance.is_negative() && advance <= advances
+    }
+}
 
 /// The contracts with settlements: (counterparty, contract, side).
 type SettlementKeys = BTreeSet<(String, String, Side)>;
@@ -1024,7 +1059,12 @@ fn settlement_keys(
         org,
         at,
         &DimFilter::new(),
-        &[S.counterparty.name(), S.contract.name(), S.side.name()],
+        &[
+            S.counterparty.name(),
+            S.contract.name(),
+            S.side.name(),
+            super::invoice::dim(),
+        ],
     )? {
         let (cp, c, side) = (
             r.dim(S.counterparty.name()),
@@ -1032,10 +1072,10 @@ fn settlement_keys(
             r.dim(S.side.name()),
         );
         if let (Some(cp), Some(c), Some(side)) = (cp, c, side) {
-            register.insert(
-                (cp.to_string(), c.to_string(), side.to_string()),
-                (r.amount(S.amount.name())?, r.amount(S.cur_amount.name())?),
-            );
+            register
+                .entry((cp.to_string(), c.to_string(), side.to_string()))
+                .or_default()
+                .push((r.amount(S.amount.name())?, r.amount(S.cur_amount.name())?));
         }
         if let (Some(cp), Some(c), Some(side)) = (cp, c, side.and_then(Side::parse)) {
             keys.insert((cp.to_string(), c.to_string(), side));
@@ -1142,15 +1182,16 @@ impl Invariant for SettlementsDebtAdvanceSplit {
                 let accounts = side_accounts(ctx, org, end, side, party)?;
                 // The register balance of the key: the filter of `super::filter` (the strings of
                 // the ids and the code of the side) over the group read once.
-                let (b_uah, b_cur) = register
+                let registered = register
                     .get(&(
                         cp_id.to_string(),
                         contract_id.to_string(),
                         side.code().to_string(),
                     ))
-                    .copied()
                     // saturate: a key without turnovers is zero (no movement)
-                    .unwrap_or((Amount::ZERO, Amount::ZERO));
+                    .map_or(&[][..], Vec::as_slice);
+                let registered = RegisterBalance::of(registered, currency);
+                let (b_uah, b_cur) = (registered.uah, registered.cur.amount());
                 let p = Position::at_by(
                     &accounts,
                     side,
@@ -1167,12 +1208,13 @@ impl Invariant for SettlementsDebtAdvanceSplit {
                 // The position is in the contract currency, as the register.
                 let debt_cur = p.debt_cur.amount();
                 let split_ok = if foreign {
-                    debt_cur == b_cur.max_of(Amount::ZERO)
+                    // The advance accounts keep no currency amount: register = debt − advance.
+                    RegisterBalance::is_split(
+ debt_cur, debt_cur - b_cur, registered.advances_cur.amount())
                         // An overpayment kept on credit 362 (debit 632).
                         || (debt_cur.is_negative() && debt_cur >= b_cur)
                 } else {
-                    (p.debt_uah == b_uah.max_of(Amount::ZERO)
-                        && p.advance_uah == (-b_uah).max_of(Amount::ZERO))
+                    RegisterBalance::is_split(p.debt_uah, p.advance_uah, registered.advances_uah)
                         // An overpayment entered with the opening balances on credit 361 (debit
                         // 631) stays there: it is the gross balance as the previous program kept
                         // it. The documents settle it by the turnover of 361 (631), and it is not
@@ -1193,9 +1235,19 @@ impl Invariant for SettlementsDebtAdvanceSplit {
                         Side::Customer => ("борг покупця", "аванс одержаний"),
                         Side::Supplier => ("наш борг постачальнику", "аванс виданий"),
                     };
+                    // The advance of an invoice waits for the supply of that invoice.
+                    let own = p.advance_uah - registered.advances_uah;
+                    let advice = if registered.advances_uah.is_positive() && own.is_positive() {
+                        format!(
+                            "зарахуйте {} авансу, решта сплачена за іншим рахунком на оплату",
+                            money(own)
+                        )
+                    } else {
+                        "зарахуйте аванс".to_string()
+                    };
                     (
                         format!(
-                            "{who}: за договором одночасно є {debt_text} {} ({}) і {advance_text} {} ({}) — зарахуйте аванс",
+                            "{who}: за договором одночасно є {debt_text} {} ({}) і {advance_text} {} ({}) — {advice}",
                             money(p.debt_uah),
                             accounts.debt,
                             money(p.advance_uah),

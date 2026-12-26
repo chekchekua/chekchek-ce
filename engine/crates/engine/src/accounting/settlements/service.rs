@@ -73,6 +73,22 @@ impl LedgerParts {
             advance_cur: CurAmount::zero(currency),
         }
     }
+
+    /// The parts of one deal of a contract, which the register gives, within the ledger of the
+    /// whole `contract`: a deal takes from the advance account no more than lies there. The rest of
+    /// its overpayment lies on the debt account (credit 361, debit 631), and the turnover of that
+    /// account settles it, so an offset never leaves 681 on debit or 371 on credit.
+    pub(crate) fn held_in(self, contract: LedgerParts) -> LedgerParts {
+        let held = contract.advance_cur.amount().max_of(Amount::ZERO);
+        if self.advance_cur.amount() <= held {
+            return self;
+        }
+        LedgerParts {
+            advance_uah: contract.advance_uah.max_of(Amount::ZERO),
+            advance_cur: CurAmount::new(held, self.advance_cur.currency()),
+            ..self
+        }
+    }
 }
 
 impl Balance {
@@ -129,6 +145,18 @@ impl Balance {
         Balance {
             ledger: None,
             ..*self
+        }
+    }
+
+    /// This balance of one deal with its parts within the ledger of the whole `contract`
+    /// ([`LedgerParts::held_in`]).
+    pub fn held_in(self, contract: &Balance) -> Balance {
+        Balance {
+            ledger: match (self.ledger, contract.ledger) {
+                (Some(deal), Some(whole)) => Some(deal.held_in(whole)),
+                (deal, _) => deal,
+            },
+            ..self
         }
     }
 

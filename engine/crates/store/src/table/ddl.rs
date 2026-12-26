@@ -98,6 +98,7 @@ impl Table {
             });
         }
         format!(
+            // sql-text: the text of a const declaration of the code
             "CREATE TABLE {}{} (\n    {}\n){}",
             if if_missing { "IF NOT EXISTS " } else { "" },
             self.name,
@@ -113,6 +114,7 @@ impl Table {
     /// `CREATE INDEX` of one declared index.
     pub fn create_index(&self, ix: &Index, if_missing: bool) -> String {
         format!(
+            // sql-text: the text of a const declaration of the code
             "CREATE {}INDEX {}{} ON {}({}){}",
             if ix.unique { "UNIQUE " } else { "" },
             if if_missing { "IF NOT EXISTS " } else { "" },

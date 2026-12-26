@@ -2,7 +2,7 @@
   "openrpc": "1.4.1",
   "info": {
     "title": "chekchek — JSON-RPC API",
-    "version": "0.24.1",
+    "version": "0.24.2",
     "description": "Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.\n\nЗ чого почати: api.overview — поняття, конвенції, модулі й рецепти (кілька КБ); далі api.module {code}, api.method {name}, api.schema {ref}, api.search {query}, api.guide {topic}. Параметри — завжди об'єкт з іменованими полями; суми — рядки «1200.50»; дати — «РРРР-ММ-ДД»; тексти — українською."
   },
   "servers": [
@@ -3806,7 +3806,7 @@
               "system": {
                 "name": "chekchek",
                 "summary": "Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.",
-                "version": "0.24.1",
+                "version": "0.24.2",
                 "openrpc": "1.4.1",
                 "transport": "…"
               },
@@ -8772,7 +8772,7 @@
               "name": "context",
               "value": {
                 "route": "/documents",
-                "appVersion": "0.24.1"
+                "appVersion": "0.24.2"
               }
             }
           ],
@@ -17750,8 +17750,8 @@
       },
       "examples": [
         {
-          "name": "Пробне перезакриття січня — рядки закриття ті самі, січень знову «Закрито»",
-          "description": "Сценарій «Картка організації — найменування англійською й кількість працівників 5 → 40 не змінюють закритих місяців, «Є наймані працівники» — змінює», крок 8",
+          "name": "Повторна проба нічого не робить, наступний місяць закривається",
+          "description": "Сценарій «Пробне перезакриття не змінює збережених показників закритого місяця — зміна декларації з ПДВ видна у звіті впливу», крок 11",
           "params": [
             {
               "name": "org",
@@ -17762,11 +17762,11 @@
             "name": "result",
             "value": {
               "org": "$org",
-              "did": "KEPT",
-              "period": "2026-01",
+              "did": "NOTHING",
+              "period": null,
               "causes": [],
               "program": false,
-              "more": true
+              "more": false
             }
           }
         }
@@ -20930,7 +20930,7 @@
                 {
                   "code": "engine",
                   "label": "Ядро",
-                  "version": "0.24.1"
+                  "version": "0.24.2"
                 }
               ]
             }
@@ -21252,7 +21252,7 @@
                     "rowOrigin": {
                       "key": "$ivanenko|661|",
                       "rule": "payroll.payment_due",
-                      "stamp": "bce9a11b528921db"
+                      "stamp": "0e84063ac477bacd"
                     },
                     "employee$": "Іваненко Іван Іванович",
                     "account$": "Заробітна плата (661)",
@@ -23952,7 +23952,7 @@
                 "module": {
                   "code": "engine",
                   "label": "Ядро",
-                  "version": "0.24.1"
+                  "version": "0.24.2"
                 }
               }
             ]
@@ -46246,7 +46246,7 @@
               }
             ],
             "x-truncated": {
-              "": 906
+              "": 907
             }
           }
         },
@@ -48299,7 +48299,7 @@
                     "rowOrigin": {
                       "key": "$dev|$payroll.accrual_kind:salary|2026-11|2026-11-01|2026-11-15|",
                       "rule": "payroll.accrual_fill",
-                      "stamp": "9af19cbd9b4e259d"
+                      "stamp": "dd2aac5fb33c43c0"
                     },
                     "employee$": "Литвин Олексій Петрович",
                     "kind$": "Оплата за окладом",
@@ -49825,7 +49825,7 @@
                     "rowOrigin": {
                       "key": "$melnyk|$payroll.accrual_kind:salary|2026-10|2026-10-01|2026-10-31|",
                       "rule": "payroll.accrual_fill",
-                      "stamp": "46c858a6ce6f86cd"
+                      "stamp": "a9039ee3a9069572"
                     },
                     "employee$": "Мельник Тарас Олегович",
                     "kind$": "Оплата за окладом",
@@ -50412,7 +50412,7 @@
                     "rowOrigin": {
                       "key": "$novak|$payroll.accrual_kind:salary|2026-03|2026-03-01|2026-03-31|",
                       "rule": "payroll.accrual_fill",
-                      "stamp": "e3dfbefce8b9dc7a"
+                      "stamp": "e69633da17ae45e5"
                     },
                     "employee$": "Новак Наталія Олегівна",
                     "kind$": "Оплата за окладом",
@@ -50722,7 +50722,7 @@
                     "rowOrigin": {
                       "key": "$b|661|",
                       "rule": "payroll.payment_due",
-                      "stamp": "86514c842dd2a17c"
+                      "stamp": "f6e31297bd0861c5"
                     },
                     "employee$": "Петренко Олег Васильович",
                     "account$": "Заробітна плата (661)",
@@ -57744,7 +57744,7 @@
                   "cDocType": 1,
                   "cDocCnt": 1,
                   "state": "NEW",
-                  "xml": "<?xml version=\"1.0\" encoding=\"windows-1251\"?><DECLAR xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"S0220104.xsd\"><DECLARHEAD><TIN>38710018</TIN><C_DOC>S02</C_DOC><C_DOC_SUB>201</C_DOC_SUB><C_DOC_VER>04</C_DOC_VER><C_DOC_TYPE>1</C_DOC_TYPE><C_DOC_CNT>1</C_DOC_CNT><C_REG>80</C_REG><C_RAJ>007</C_RAJ><PERIOD_MONTH>10</PERIOD_MONTH><PERIOD_TYPE>1</PERIOD_TYPE><PERIOD_YEAR>2026</PERIOD_YEAR><D_FILL>20112026</D_FILL><SOFTWARE>chekchek 0.24.1</SOFTWARE></DECLARHEAD><DECLARBODY><FIRM_EDRPOU>38710018</FIRM_EDRPOU><FIRM_NAME>ТОВ «Тестова організація»</FIRM_NAME><OBL>80</OBL><RAY>007</RAY><A2010_1>15.4</A2010_1><A2020_1>0.0</A2020_1><A2030_1>1</A2030_1><A2040_1>0.0</A2040_1><A2050_1>0.0</A2050_1><KATOTTG_FACT>80000000000719633</KATOTTG_FACT><YY>2026</YY><MY_DATE>листопада</MY_DATE></DECLARBODY></DECLAR>"
+                  "xml": "<?xml version=\"1.0\" encoding=\"windows-1251\"?><DECLAR xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"S0220104.xsd\"><DECLARHEAD><TIN>38710018</TIN><C_DOC>S02</C_DOC><C_DOC_SUB>201</C_DOC_SUB><C_DOC_VER>04</C_DOC_VER><C_DOC_TYPE>1</C_DOC_TYPE><C_DOC_CNT>1</C_DOC_CNT><C_REG>80</C_REG><C_RAJ>007</C_RAJ><PERIOD_MONTH>10</PERIOD_MONTH><PERIOD_TYPE>1</PERIOD_TYPE><PERIOD_YEAR>2026</PERIOD_YEAR><D_FILL>20112026</D_FILL><SOFTWARE>chekchek 0.24.2</SOFTWARE></DECLARHEAD><DECLARBODY><FIRM_EDRPOU>38710018</FIRM_EDRPOU><FIRM_NAME>ТОВ «Тестова організація»</FIRM_NAME><OBL>80</OBL><RAY>007</RAY><A2010_1>15.4</A2010_1><A2020_1>0.0</A2020_1><A2030_1>1</A2030_1><A2040_1>0.0</A2040_1><A2050_1>0.0</A2050_1><KATOTTG_FACT>80000000000719633</KATOTTG_FACT><YY>2026</YY><MY_DATE>листопада</MY_DATE></DECLARBODY></DECLAR>"
                 }
               ],
               "packageId": "$id5",
@@ -58959,7 +58959,7 @@
                   "cDocType": 0,
                   "cDocCnt": 2,
                   "state": "ORIGINAL",
-                  "xml": "<?xml version=\"1.0\" encoding=\"windows-1251\"?><DECLAR xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"J1201016.xsd\"><DECLARHEAD><TIN>38710018</TIN><C_DOC>J12</C_DOC><C_DOC_SUB>010</C_DOC_SUB><C_DOC_VER>16</C_DOC_VER><C_DOC_TYPE>0</C_DOC_TYPE><C_DOC_CNT>2</C_DOC_CNT><C_REG>26</C_REG><C_RAJ>50</C_RAJ><PERIOD_MONTH>3</PERIOD_MONTH><PERIOD_TYPE>1</PERIOD_TYPE><PERIOD_YEAR>2026</PERIOD_YEAR><C_STI_ORIG>2650</C_STI_ORIG><C_DOC_STAN>1</C_DOC_STAN><D_FILL>10042026</D_FILL><SOFTWARE>chekchek 0.24.1</SOFTWARE></DECLARHEAD><DECLARBODY><HFILL>06032026</HFILL><HNUM>2</HNUM><HNAMESEL>ТОВ «Тестова організація»</HNAMESEL><HNAMEBUY>ТОВ «Покупець»</HNAMEBUY><HKSEL>387100180126</HKSEL><HTINSEL>38710018</HTINSEL><HKS>1</HKS><HKBUY>410000070001</HKBUY><HTINBUY>41000007</HTINBUY><HKB>1</HKB><R04G11>3000.00</R04G11><R01G8>3000.00</R01G8><RXXXXG3S ROWNUM=\"1\">Товар</RXXXXG3S><RXXXXG4 ROWNUM=\"1\">1701</RXXXXG4><RXXXXG4S ROWNUM=\"1\">шт</RXXXXG4S><RXXXXG105_2S ROWNUM=\"1\">2009</RXXXXG105_2S><RXXXXG008 ROWNUM=\"1\">902</RXXXXG008><RXXXXG010 ROWNUM=\"1\">3000.00</RXXXXG010><HBOS>Іван ПЕТРЕНКО</HBOS><HKBOS>1234567890</HKBOS></DECLARBODY></DECLAR>",
+                  "xml": "<?xml version=\"1.0\" encoding=\"windows-1251\"?><DECLAR xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"J1201016.xsd\"><DECLARHEAD><TIN>38710018</TIN><C_DOC>J12</C_DOC><C_DOC_SUB>010</C_DOC_SUB><C_DOC_VER>16</C_DOC_VER><C_DOC_TYPE>0</C_DOC_TYPE><C_DOC_CNT>2</C_DOC_CNT><C_REG>26</C_REG><C_RAJ>50</C_RAJ><PERIOD_MONTH>3</PERIOD_MONTH><PERIOD_TYPE>1</PERIOD_TYPE><PERIOD_YEAR>2026</PERIOD_YEAR><C_STI_ORIG>2650</C_STI_ORIG><C_DOC_STAN>1</C_DOC_STAN><D_FILL>10042026</D_FILL><SOFTWARE>chekchek 0.24.2</SOFTWARE></DECLARHEAD><DECLARBODY><HFILL>06032026</HFILL><HNUM>2</HNUM><HNAMESEL>ТОВ «Тестова організація»</HNAMESEL><HNAMEBUY>ТОВ «Покупець»</HNAMEBUY><HKSEL>387100180126</HKSEL><HTINSEL>38710018</HTINSEL><HKS>1</HKS><HKBUY>410000070001</HKBUY><HTINBUY>41000007</HTINBUY><HKB>1</HKB><R04G11>3000.00</R04G11><R01G8>3000.00</R01G8><RXXXXG3S ROWNUM=\"1\">Товар</RXXXXG3S><RXXXXG4 ROWNUM=\"1\">1701</RXXXXG4><RXXXXG4S ROWNUM=\"1\">шт</RXXXXG4S><RXXXXG105_2S ROWNUM=\"1\">2009</RXXXXG105_2S><RXXXXG008 ROWNUM=\"1\">902</RXXXXG008><RXXXXG010 ROWNUM=\"1\">3000.00</RXXXXG010><HBOS>Іван ПЕТРЕНКО</HBOS><HKBOS>1234567890</HKBOS></DECLARBODY></DECLAR>",
                   "data": {
                     "code": "J1201016",
                     "values": {
@@ -64861,7 +64861,7 @@
               "openrpc": "1.4.1",
               "info": {
                 "title": "chekchek — JSON-RPC API",
-                "version": "0.24.1",
+                "version": "0.24.2",
                 "description": "Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.\n\nЗ чого почати: api.overview — поняття, конвенції, модулі й рецепти (кілька КБ); далі api.module {code}, api.method {name}, api.schema {ref}, api.search {query}, api.guide {topic}. Параметри — завжди об'єкт з іменованими полями; суми — рядки «1200.50»; дати — «РРРР-ММ-ДД»; тексти — українською."
               },
               "servers": [
@@ -66192,7 +66192,7 @@
             "name": "result",
             "value": {
               "status": "WAITING",
-              "currentVersion": "0.24.1",
+              "currentVersion": "0.24.2",
               "postponed": false,
               "mayChange": true
             }
@@ -73071,7 +73071,7 @@
           "result": {
             "name": "result",
             "value": {
-              "version": "0.24.1",
+              "version": "0.24.2",
               "dbPath": ":memory:",
               "modules": [
                 {
@@ -76715,8 +76715,8 @@
           }
         },
         {
-          "name": "Після першого УР уточнювати нічого — рядок 15 подано −3 000 / −600",
-          "description": "Сценарій «Другий УР за місяць із рядком 15: графа 4 рядка 15.1 — графа 5 першого УР (−3 000 / −600), різниця −1 500 / −300», крок 15",
+          "name": "План уточнення порожній — дані обліку травня лишилися за попереднім правилом",
+          "description": "Сценарій «Подано за попередньою версією, кредит травня завищено на 100 — уточнюючий розрахунок програма не складає, рядок 16.2 червня порожній; проводку вносять вручну, а після РК сторнують», крок 9",
           "params": [
             {
               "name": "org",
@@ -76724,31 +76724,30 @@
             },
             {
               "name": "period",
-              "value": "2026-09"
+              "value": "2026-05"
             }
           ],
           "result": {
             "name": "result",
             "value": {
-              "period": "2026-09",
-              "date": "2026-11-05",
-              "deadline": "2026-10-20",
+              "period": "2026-05",
+              "date": "2026-06-30",
+              "deadline": "2026-06-22",
               "action": "NONE",
               "filed": {
-                "source": "CORRECTION",
-                "fileName": "26500012345678J0217026300000000111120262650.xml",
-                "document": "$ur1",
-                "filedAt": "2026-11-05"
+                "source": "DECLARATION",
+                "fileName": "26500038710018J0200126100000000110520262650.xml",
+                "filedAt": "2026-06-18"
               },
               "lines": [
                 {
                   "code": "1.1",
                   "label": "Операції на митній території України, що оподатковуються за основною ставкою",
-                  "baseBefore": "100000.00",
-                  "baseAfter": "100000.00",
+                  "baseBefore": "0.00",
+                  "baseAfter": "0.00",
                   "baseDiff": "0.00",
-                  "vatBefore": "20000.00",
-                  "vatAfter": "20000.00",
+                  "vatBefore": "0.00",
+                  "vatAfter": "0.00",
                   "vatDiff": "0.00"
                 },
                 {
@@ -76785,9 +76784,9 @@
               "paymentShortfall": "0.00",
               "unpaidLiabilities": "0.00",
               "liabilityReduction": "0.00",
-              "seaAmount": "0.00",
-              "alreadyCorrected": true,
-              "basis": "уточнюючий розрахунок УР-000001 від 05.11.2026",
+              "seaAmount": "1000.00",
+              "alreadyCorrected": false,
+              "basis": "декларація за травень 2026, подана 18.06.2026",
               "notes": [],
               "d2": []
             },
@@ -180412,7 +180411,7 @@
       }
     ]
   },
-  "x-apiHash": "sha256:e34da6d048be120b",
+  "x-apiHash": "sha256:6bbec27c9c4b4067",
   "x-sharedSchemas": "Схеми, що повторюються, записано один раз у components.schemas з префіксами field:, enum:, param:, result:, type: і замінено на $ref (enum: — через allOf поруч із власними title і description поля); після розгортання $ref — той самий документ, частини якого віддають api.method і api.schema (без того, що названо в x-unpublished).",
   "x-unpublished": "Повний документ, без рецептів (x-guides — їх віддає api.guide)."
 }

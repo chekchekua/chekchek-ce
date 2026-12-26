@@ -105,10 +105,14 @@ pub struct BaseUpgrade {
     /// Why stale months were left: the accountant closes them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<String>,
+    /// What everyone may read in place of `message`, when `message` quotes an error: the text of an
+    /// error names objects of the database.
+    #[serde(skip)]
+    open_message: Option<String>,
 }
 
 impl BaseUpgrade {
-    fn new(state: UpgradeState, message: impl Into<String>) -> BaseUpgrade {
+    pub fn new(state: UpgradeState, message: impl Into<String>) -> BaseUpgrade {
         BaseUpgrade {
             state,
             message: message.into(),
@@ -116,9 +120,46 @@ impl BaseUpgrade {
             done: None,
             reclosed: Vec::new(),
             left: Vec::new(),
+            open_message: None,
+        }
+    }
+
+    /// The database could not be upgraded: `what` for everyone, with the `error` for those who see
+    /// the database.
+    pub fn failed(what: &str, error: &Error) -> BaseUpgrade {
+        let mut b = BaseUpgrade::new(UpgradeState::Failed, "");
+        b.say_error(what, error);
+        b
+    }
+
+    fn say_error(&mut self, what: &str, error: &Error) {
+        self.message = format!("{what}: {error}");
+        self.open_message = Some(format!("{what}. {REASON_ELSEWHERE}"));
+    }
+
+    /// The state for a caller who is neither on this computer nor logged into the database: without
+    /// the months and the reasons, which name its organizations, documents and amounts.
+    pub fn for_everyone(self) -> BaseUpgrade {
+        BaseUpgrade {
+            message: match self.open_message {
+                Some(open) => open,
+                None => self.message,
+            },
+            reclosed: Vec::new(),
+            left: if self.left.is_empty() {
+                Vec::new()
+            } else {
+                vec![REASON_ELSEWHERE.to_string()]
+            },
+            open_message: None,
+            ..self
         }
     }
 }
+
+/// Said in place of a reason that [`BaseUpgrade::for_everyone`] leaves out.
+const REASON_ELSEWHERE: &str =
+    "Причину видно після входу в базу або на комп'ютері, де працює програма";
 
 /// The message for a database that waits or is being upgraded (the 1009 rejection of its calls).
 pub const UPGRADING_TEXT: &str = "База оновлюється після оновлення програми. Зачекайте кілька хвилин: програма відкриє її сама, щойно оновлення закінчиться";
@@ -185,7 +226,8 @@ impl Upgrades {
         }
     }
 
-    fn set(&self, id: &str, b: BaseUpgrade) {
+    /// Records the state of database `id`.
+    pub fn set(&self, id: &str, b: BaseUpgrade) {
         let mut inner = self.lock();
         inner.bases.insert(id.to_string(), b);
         self.update_pending(&inner);
@@ -666,10 +708,7 @@ fn upgrade_one(state: &Live, dir: &CatalogDirectory, id: &str, wait_busy: bool) 
                     .details(json!({"reason": e.to_string()}))
                     .refused(),
             );
-            upgrades.set(
-                id,
-                BaseUpgrade::new(UpgradeState::Failed, format!("Базу не оновлено: {e}")),
-            );
+            upgrades.set(id, BaseUpgrade::failed("Базу не оновлено", &e));
             false
         }
     }
@@ -1014,6 +1053,7 @@ fn finish_reclose(
             let mut b = before.unwrap_or_else(|| BaseUpgrade::new(UpgradeState::Done, ""));
             b.state = UpgradeState::Done;
             b.message = message;
+            b.open_message = None;
             b.months = None;
             b.done = None;
             b.reclosed = match upgrades.of(id) {
@@ -1032,7 +1072,7 @@ fn finish_reclose(
                 Some(mut b) => {
                     tracing::warn!(base = id, "місяці не перезакрито після оновлення: {e}");
                     b.state = UpgradeState::Done;
-                    b.message = format!("Місяці не перезакрито після оновлення: {e}");
+                    b.say_error("Місяці не перезакрито після оновлення", &e);
                     upgrades.set(id, b);
                 }
             }

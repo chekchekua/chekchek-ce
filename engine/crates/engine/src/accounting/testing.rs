@@ -41,6 +41,12 @@ use crate::meta::DocumentTypeMeta;
 use crate::posting::{PostingCtx, PostingReads};
 use crate::report::ReportResult;
 
+/// Copies the database of `conn` (a test keeps it in memory) into the new file `path`, for several
+/// connections to one database.
+pub fn copy_base(conn: &Connection, path: &std::path::Path) {
+    store::copy_into(conn, path).expect("a copy of the database");
+}
+
 /// A diagnostic with any string code, for testing code that reads diagnostics (grouping the days of
 /// a limit, the rules of a set of forms). Outside tests, a module creates one only from a notice in
 /// its catalogue (`Diagnostic::from(Notice)`).

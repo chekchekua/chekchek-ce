@@ -34,9 +34,7 @@ fn a_posting_committed_between_two_reads_of_a_snapshot_is_not_seen() {
     let dir = std::env::temp_dir().join(format!("snapshot-{}", Id::new()));
     std::fs::create_dir_all(&dir).expect("dir");
     let path = dir.join("base.db");
-    t.conn
-        .execute("VACUUM INTO ?1", [path.to_str().expect("path")])
-        .expect("copy");
+    engine::testing::copy_base(&t.conn, &path);
     let app = std::sync::Arc::clone(&t.app);
     let mut writer = app.open(&path).expect("writer");
     let reader = app.open(&path).expect("reader");
