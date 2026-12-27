@@ -142,6 +142,7 @@ mod tests {
             label: Some("платник єдиного податку групи 3, ставка 5 %".into()),
             valid_from: Some(d("2026-01-01")),
             document: Some(Id::new()),
+            fixed_rate_note: None,
             limit: Some(limit),
         };
         assert_eq!(keys(&status), property_names::<StatusOutput>());

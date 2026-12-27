@@ -49,6 +49,7 @@ FakeRpc _rpc({
   bool? employees,
   String kind = 'FOP',
   String? platformNote,
+  String? rateNote,
 }) {
   final rpc = standardRpc();
   rpc.on('catalog.list', (p) {
@@ -83,6 +84,8 @@ FakeRpc _rpc({
         'rate': 'WITHOUT_VAT',
         'vatPayer': false,
         'label': 'платник єдиного податку 3 групи, ставка 5 %',
+        'fixedRate': rateNote == null ? null : '299.52',
+        'fixedRateNote': ?rateNote,
         'validFrom': '2026-01-01',
         'document': 'doc-status',
         'limit': {
@@ -199,6 +202,25 @@ void main() {
     expect(fop.calendar, isShown);
     expect(app.screen, showsText('сплачено', times: null));
     expect(app.screen, showsText('очікується'));
+  });
+
+  testWidgets('the status card warns of a monthly rate of an earlier year', (
+    tester,
+  ) async {
+    const note = 'Якщо рішення ради — 9 %, ставка з 01.01.2027 — 332,19 грн';
+    var app = await pumpApp(
+      tester,
+      _rpc(group: 1, rateNote: note),
+      location: '/fop',
+      store: _store,
+    );
+    var fop = app.harness(FopPageHarness.kind);
+    expect(fop.rateNote, isShown);
+    expect(fop.statusCard.texts, contains(note));
+
+    app = await pumpApp(tester, _rpc(), location: '/fop', store: _store);
+    fop = app.harness(FopPageHarness.kind);
+    expect(fop.rateNote, isNotShown);
   });
 
   testWidgets('without «Створення» the status and the manual income entry '

@@ -1,5 +1,5 @@
-//! «Податковий календар платника єдиного податку» `fop.tax_calendar`: the deadlines, accrued,
-//! paid and the balance of the year (`queries::obligations`).
+//! «Податковий календар платника єдиного податку» `fop.tax_calendar`: what is due in the year, with
+//! the amounts accrued, paid and the balance (`queries::obligations`).
 
 use engine::prelude::*;
 use engine::report::std_params;
@@ -100,9 +100,10 @@ impl Report for TaxCalendar {
                         ),
                     ),
                 );
-            } else if o.kind == ObligationKind::Declaration {
+            } else if let Some((_, reported)) = o.report {
+                // a declaration that the program prepares; it may be that of the previous year
                 let preview = DeclarationParams {
-                    year: YearParams::of(org, year),
+                    year: YearParams::of(org, reported.year_of()),
                     period: DeclPeriod::Year,
                 };
                 row = row.drill(

@@ -10,6 +10,7 @@ use engine::acc;
 use std::collections::BTreeMap;
 
 use chrono::Datelike;
+use engine::closing::accounting_start;
 use engine::prelude::*;
 use kernel::OnDate;
 use kernel::{Year, dates};
@@ -22,6 +23,7 @@ use crate::model::policy::{EsvSchedule, FopPolicy};
 use crate::model::rates::YearRates;
 use crate::model::status::{Group, Timeline};
 use crate::model::taxes::FopTax;
+use crate::queries::council_rate::EarlierRate;
 use crate::queries::{declaration, esv, fixed_month, general, payments};
 
 /// One line of the calendar.
@@ -189,10 +191,16 @@ fn raw(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligation>> {
             let hint = advance_day_off_hint(&cal, due);
             let tax_due = f.single_tax + f.excess_tax;
             if !tax_due.is_zero() {
+                let mut label = format!("Єдиний податок групи {}{hint}", f.group);
+                if f.single_tax.is_positive()
+                    && let Some(rate) = EarlierRate::of_month(ctx, org, &t, p)?
+                {
+                    label.push_str(&rate.hint());
+                }
                 out.push(ob(
                     due,
                     ObligationKind::SingleTax,
-                    format!("Єдиний податок групи {}{hint}", f.group),
+                    label,
                     p.label_ua(),
                     Some(FopTax::SingleTaxFop),
                     tax_due,
@@ -584,17 +592,44 @@ fn opening_esv_of_quarter(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<Amo
     Ok(sum)
 }
 
-/// The calendar of a year with payments allocated and statuses.
+/// The calendar of a year: everything that is due in it, i.e. the obligations of the year and those
+/// of the previous year whose deadline is in this one (ЄСВ of the 4th quarter in January, the tax
+/// and the declaration of the year in spring). The rows of the previous year are the same as in its
+/// own calendar.
 pub fn calendar(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligation>> {
-    let mut list = raw(ctx, org, year)?;
-    // Obligations of the previous year still due this year take the first payments (there is no
-    // year before the year 1 of the calendar, so nothing carries over).
-    let before = match year.prev() {
-        Some(prev) => raw(ctx, org, prev)?,
+    let own = raw(ctx, org, year)?;
+    // A year before the books was the business of the previous accounting: its debts are in the
+    // opening balances, which are obligations of the first year.
+    let start = accounting_start(ctx, org)?;
+    let in_books = |year: &Year| start.is_none_or(|start| start <= year.last_day());
+    let Some(prev) = year.prev().filter(in_books) else {
+        return allocated(ctx, org, year, own, &[]);
+    };
+
+    let before = raw(ctx, org, prev)?;
+    let earlier = match prev.prev().filter(in_books) {
+        Some(earlier) => raw(ctx, org, earlier)?,
         None => Vec::new(),
     };
-    let carry: Vec<Obligation> = before
-        .into_iter()
+    let mut list = allocated(ctx, org, prev, before.clone(), &earlier)?;
+    list.retain(|o| o.due.year() >= year.get());
+    list.extend(allocated(ctx, org, year, own, &before)?);
+    list.sort_by(|a, b| a.due.cmp(&b.due).then(a.kind.rank().cmp(&b.kind.rank())));
+    Ok(list)
+}
+
+/// The obligations `list` of a year with payments allocated and statuses; `before` are the
+/// obligations of the previous year.
+fn allocated(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    year: Year,
+    mut list: Vec<Obligation>,
+    before: &[Obligation],
+) -> Result<Vec<Obligation>> {
+    // Obligations of the previous year still due this year take the first payments.
+    let carry: Vec<&Obligation> = before
+        .iter()
         .filter(|o| o.due.year() >= year.get() && !o.accrued.is_zero())
         .collect();
     let mut by_tax: BTreeMap<FopTax, Amount> = BTreeMap::new();

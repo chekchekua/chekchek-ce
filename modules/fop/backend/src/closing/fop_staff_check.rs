@@ -78,9 +78,11 @@ fn general_payer(ctx: &ReadCtx<'_>, id: &Id) -> Result<Option<CatalogItem>> {
     let Some(item) = ctx.catalog_item_opt(id)? else {
         return Ok(None);
     };
+    if item.catalog_type != Counterparty::CODE {
+        return Ok(None);
+    }
     let data = item.data_draft::<CounterpartyData>().strict()?;
-    Ok((item.catalog_type == engine::kinds::Counterparty::CODE
-        && data.kind != Some(CounterpartyKind::Person)
+    Ok((data.kind != Some(CounterpartyKind::Person)
         && data.tax_system == Some(CounterpartyTaxSystem::General))
     .then_some(item))
 }
@@ -139,11 +141,20 @@ fn g2_buyers(
         cr: Some(acc::REVENUE_SERVICES.code().into()),
         ..Default::default()
     })?;
+    let chart = ctx.chart()?;
     for e in sales {
-        // The subconto of 361 is the counterparty; when it is blank (or not an id), there is no
-        // buyer to check.
-        let what = "аналітика «Контрагент» рахунку 361";
-        let Some(cp) = engine::stored_id(e.entry.dr_sub[0].as_deref(), what)? else {
+        // A sale by a Z-report names no buyer: 333 of a card payment is kept by the cash flow item,
+        // the money of the desk by the desk. Its buyers are the population.
+        let Some(slot) = chart
+            .get(&e.entry.dr)
+            .and_then(|a| a.subconto_index(Counterparty::CODE))
+        else {
+            continue;
+        };
+        // A blank subconto is no buyer to check.
+        let what = "аналітика «Контрагент» рахунку розрахунків з покупцем";
+        let stored = e.entry.dr_sub.get(slot).and_then(Option::as_deref);
+        let Some(cp) = engine::stored_id(stored, what)? else {
             continue;
         };
         if seen.contains(&cp) || !in_g2(e.moment.date) {

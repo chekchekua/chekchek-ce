@@ -1624,7 +1624,9 @@ class WizardTax {
 /// the general system (ПКУ розд. III), ПДВ only for a VAT payer.
 const coreWizardTaxes = <WizardTax>[
   WizardTax('pdfo', 'ПДФО'),
-  WizardTax('military_levy', 'Військовий збір'),
+  // The full name of the catalog: the levy a payer of the single tax owes from
+  // its own income is another tax, on the same account 642.
+  WizardTax('military_levy', 'Військовий збір з доходів фізичних осіб'),
   WizardTax('esv', 'ЄСВ'),
   WizardTax('vat', 'ПДВ', applies: _vatPayer),
   WizardTax(

@@ -24,6 +24,7 @@
           "rate": null,
           "vatPayer": false,
           "fixedRate": null,
+          "fixedRateNote": null,
           "label": null,
           "validFrom": null,
           "document": null,

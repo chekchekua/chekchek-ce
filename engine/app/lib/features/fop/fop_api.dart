@@ -81,6 +81,7 @@ class FopStatus {
     this.rate,
     this.vatPayer = false,
     this.fixedRate,
+    this.fixedRateNote,
     this.label,
     this.validFrom,
     this.document,
@@ -98,6 +99,7 @@ class FopStatus {
       rate: r.optString('rate'),
       vatPayer: r.boolOr('vatPayer', false),
       fixedRate: r.optString('fixedRate'),
+      fixedRateNote: r.optString('fixedRateNote'),
       label: r.optString('label'),
       validFrom: r.optString('validFrom'),
       document: r.optString('document'),
@@ -116,6 +118,10 @@ class FopStatus {
   final String? rate;
   final bool vatPayer;
   final String? fixedRate;
+
+  /// Why the monthly rate of groups 1–2 must be checked: it was entered in an
+  /// earlier year, by another minimum.
+  final String? fixedRateNote;
   final String? label;
   final String? validFrom;
 

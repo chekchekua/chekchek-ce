@@ -201,6 +201,14 @@ class _StatusCard extends ConsumerWidget {
               ].join(' • '),
               style: theme.textTheme.bodySmall,
             ),
+            if (s.fixedRateNote case final note?) ...[
+              const SizedBox(height: 8),
+              NoticeBanner(
+                key: const Key('fop-rate-note'),
+                tone: StatusTone.warning,
+                text: note,
+              ),
+            ],
           ],
           const SizedBox(height: 12),
           Wrap(

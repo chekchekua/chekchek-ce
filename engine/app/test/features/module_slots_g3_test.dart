@@ -153,4 +153,14 @@ void main() {
       expect(regformPanelsOf(_all, 'payroll'), isEmpty);
     });
   });
+
+  group('ownTaxCalendar', () {
+    test('fop: every ФОП has its own tax calendar, a legal entity none', () {
+      expect(_additions(ownTaxCalendar), ['fop *']);
+      const fop = OrgProfile(kind: OrgKind.fop);
+      const llc = OrgProfile(taxSystem: OrgTaxSystem.single3);
+      expect(ownTaxCalendarOf(_all, fop)?.location, '/fop');
+      expect(ownTaxCalendarOf(_all, llc), isNull);
+    });
+  });
 }

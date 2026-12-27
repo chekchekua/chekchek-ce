@@ -8,7 +8,7 @@ import 'package:oblik/features/reports/report_slots.dart';
 import 'package:oblik/features/sections/section_slots.dart';
 import 'package:oblik/features/setup/setup_slots.dart';
 
-/// The seven slots of the generic screens: each is declared by its host, next to it, and named
+/// The eight slots of the generic screens: each is declared by its host, next to it, and named
 /// after it; no two share a name.
 void main() {
   final slots = <Slot<Object>, String>{
@@ -17,6 +17,7 @@ void main() {
     processorScreen: 'sections',
     dashboardPanel: 'dashboard',
     regformPanel: 'regforms',
+    ownTaxCalendar: 'regforms',
     reportViewer: 'reports',
     setupPart: 'setup',
   };

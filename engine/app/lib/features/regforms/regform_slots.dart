@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/models/org_profile.dart';
 import '../../core/modules/active_modules.dart';
 import '../../core/modules/slot.dart';
 import 'regforms_models.dart';
@@ -47,3 +48,28 @@ const regformPanel = Slot<RegformPanel>('regforms.panel');
 /// modules (`lib/modules.dart`).
 List<RegformPanel> regformPanelsOf(ActiveModules modules, String module) =>
     modules.of(regformPanel, module);
+
+/// The tax calendar of a module for the organizations whose deadlines the
+/// server keeps out of «Календар звітності»: which organizations it is for
+/// ([applies]), what the screen tells them in place of its empty table
+/// ([message]), and the page with the calendar ([location]).
+final class OwnTaxCalendar {
+  const OwnTaxCalendar({
+    required this.applies,
+    required this.message,
+    required this.location,
+  });
+
+  final bool Function(OrgProfile profile) applies;
+  final String Function(OrgProfile profile) message;
+  final String location;
+}
+
+/// The tax calendars of the modules; «Календар звітності» reads
+/// [ownTaxCalendarOf] and imports no module.
+const ownTaxCalendar = Slot<OwnTaxCalendar>('regforms.ownTaxCalendar');
+
+/// The tax calendar of the organization with [profile]; `null` if its deadlines
+/// are in «Календар звітності».
+OwnTaxCalendar? ownTaxCalendarOf(ActiveModules modules, OrgProfile profile) =>
+    modules.of(ownTaxCalendar).where((c) => c.applies(profile)).firstOrNull;

@@ -1,4 +1,4 @@
-//! Tax calendar of a legal entity's local taxes: the deadlines of a year's returns and payments,
+//! Tax calendar of a legal entity's local taxes: the deadlines of the returns and payments of a year,
 //! with the amounts accrued, paid and due.
 //!
 //! Deadlines come from the norms of the module and of the core, read on the date of the obligation:
@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, NaiveDate};
 use engine::calendar::{FilingPeriod, NormCalendar};
+use engine::closing::accounting_start;
 use engine::prelude::*;
 use kernel::{Year, dates};
 use schemars::JsonSchema;
@@ -325,8 +326,30 @@ struct Pay {
     note: &'static str,
 }
 
-/// The organization's calendar for `year`.
+/// The organization's calendar of `year`: everything that is due in it, i.e. the obligations of the
+/// year and those of the previous year whose deadline is in this one (the advances and the quarterly
+/// returns of the 4th quarter, the land payment for December). The rows of the previous year are the
+/// same as in its own calendar.
 pub fn calendar(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligation>> {
+    let own = obligations_of(ctx, org, year)?;
+    // A year before the books was the business of the previous accounting.
+    let start = accounting_start(ctx, org)?;
+    let Some(prev) = year
+        .prev()
+        .filter(|prev| start.is_none_or(|start| start <= prev.last_day()))
+    else {
+        return Ok(own);
+    };
+
+    let mut rows = obligations_of(ctx, org, prev)?;
+    rows.retain(|o| o.due.year() >= year.get());
+    rows.extend(own);
+    rows.sort_by(|a, b| a.due.cmp(&b.due).then(a.key.cmp(&b.key)));
+    Ok(rows)
+}
+
+/// The obligations of the organization for `year`, whatever the year of their deadline.
+fn obligations_of(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligation>> {
     let today = ctx.today();
     let mut rows: Vec<Obligation> = Vec::new();
     // The declarations of new objects: the key of the row and the day the right arose.

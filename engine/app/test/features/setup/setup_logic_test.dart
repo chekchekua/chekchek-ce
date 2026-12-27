@@ -1104,7 +1104,13 @@ void main() {
         ..set('tax.taxSystem', 'SINGLE_3');
       expect(
         [for (final t in wizardTaxOptions(single)) t.code],
-        ['pdfo', 'military_levy', 'esv', 'single_tax_legal'],
+        [
+          'pdfo',
+          'military_levy',
+          'esv',
+          'single_tax_legal',
+          'military_levy_legal',
+        ],
       );
       final fop = SetupDraft(parts)
         ..set('legalForm', 'fop')
@@ -1120,6 +1126,55 @@ void main() {
           'esv_self',
         ],
       );
+    });
+
+    test('a company on the single tax enters its own military levy apart from '
+        'the levy withheld from salaries', () {
+      final d = SetupDraft(parts)
+        ..set('legalForm', 'llc')
+        ..set('tax.taxSystem', 'SINGLE_3')
+        ..setRows('balances.taxes', [
+          {
+            'uid': '1',
+            'tax': 'military_levy_legal',
+            'side': 'DEBT',
+            'amount': '4000.00',
+          },
+          {
+            'uid': '2',
+            'tax': 'military_levy',
+            'side': 'DEBT',
+            'amount': '500.00',
+          },
+        ]);
+      expect(
+        [
+          for (final t in wizardTaxOptions(d))
+            if (t.code.startsWith('military_levy')) t.name,
+        ],
+        [
+          'Військовий збір з доходів фізичних осіб',
+          'Військовий збір юридичної особи — платника єдиного податку групи 3',
+        ],
+      );
+      final req = setupRequest(
+        tables: _tables,
+        d,
+        taxIds: const {
+          'military_levy_legal': 'tax-own',
+          'military_levy': 'tax-salary',
+        },
+      );
+      expect((req['balances']! as Map)['accounts'], [
+        {'account': '642', 'cr': '4000.00', 'sub1': 'tax-own'},
+        {'account': '642', 'cr': '500.00', 'sub1': 'tax-salary'},
+      ]);
+
+      // A company on the general system has only the levy of the salaries.
+      d.set('tax.taxSystem', 'GENERAL');
+      expect([
+        for (final t in wizardTaxOptions(d)) t.code,
+      ], isNot(contains('military_levy_legal')));
     });
 
     test('the taxes the module fop seeds come from its part', () {

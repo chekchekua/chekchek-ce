@@ -239,7 +239,7 @@
                 "rowOrigin": {
                   "key": "$dev|$payroll.accrual_kind:salary|2026-11|2026-11-01|2026-11-15|",
                   "rule": "payroll.accrual_fill",
-                  "stamp": "dd2aac5fb33c43c0"
+                  "stamp": "4a32f12b2d963895"
                 },
                 "employee$": "Литвин Олексій Петрович",
                 "kind$": "Оплата за окладом",

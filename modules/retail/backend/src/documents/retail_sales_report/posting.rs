@@ -6,6 +6,8 @@
 //! (ПКУ п. 187.1 «б»): at the document's moment on its date, and with the same sequence on the
 //! earlier day.
 
+mod shares;
+
 use std::collections::BTreeMap;
 
 use engine::acc::{self, Side};
@@ -23,6 +25,7 @@ use engine::vat::attrs::VatEventAttrs;
 use kernel::{Currency, Exact, Rounding};
 use serde::Serialize;
 
+use self::shares::money_of_lines;
 use super::RETAIL_SALES_REPORT;
 use super::lines::{LineKind, ZLine, compute, day_payments};
 use super::meta::{Pay, ZReportHeader};
@@ -204,6 +207,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     };
     let rounding = CashRounding { ctx };
     let lines = compute(ctx, doc, Some(&store), payer)?;
+    let shares = money_of_lines(doc, &lines)?;
     let z = format!(
         "Z-звіт № {} ПРРО {}",
         h.z_fiscal_number, h.prro_fiscal_number
@@ -214,7 +218,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     let mut costing: BTreeMap<(Date, Ref<Item>, VatRate), Qty> = BTreeMap::new();
     // (item, qty, the sale day, the day of the return's checks)
     let mut cost_returns: Vec<(Ref<Item>, Qty, Date, Date)> = Vec::new();
-    for l in &lines {
+    for (l, share) in lines.iter().zip(&shares) {
         // Books what this line posts on the day of its checks.
         let (gl_from, mv_from) = (set.gl.len(), movements.len());
         let revenue_code = if l.service {
@@ -244,17 +248,14 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
             1
         };
         let signed = |a: Amount| if sign < 0 { -a } else { a };
-        let amount = l.amount.amount();
         match l.kind {
             LineKind::Sale | LineKind::SameDayReturn => {
                 let parts: Vec<(Pay, Amount)> = if l.kind == LineKind::Sale {
-                    vec![
-                        (Pay::Cash, l.cash),
-                        (Pay::Card, l.card),
-                        (Pay::Other, l.other),
-                    ]
+                    [Pay::Cash, Pay::Card, Pay::Other]
+                        .map(|form| (form, share.paid(form)))
+                        .to_vec()
                 } else {
-                    vec![(l.pay, amount - l.rounded_off)]
+                    vec![(l.pay, share.paid(l.pay))]
                 };
                 for (p, a) in parts {
                     set.entry(
@@ -267,14 +268,14 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                         ),
                     );
                 }
-                if !l.rounded_off.is_zero() {
+                if !share.rounded_off.is_zero() {
                     // The cash of the check was rounded down: the revenue stays whole (the rounding
                     // is no discount, Постанова НБУ № 25 п. 4, 4-1).
                     set.entry(if l.kind == LineKind::Sale {
-                        entry(rounding.loss()?, revenue()?, l.rounded_off)
+                        entry(rounding.loss()?, revenue()?, share.rounded_off)
                             .content(format!("Заокруглення готівки в чеках, {z}"))
                     } else {
-                        entry(revenue()?, rounding.gain()?, l.rounded_off)
+                        entry(revenue()?, rounding.gain()?, share.rounded_off)
                             .content(format!("Заокруглення готівки в чеках повернення, {z}"))
                     });
                 }
@@ -317,7 +318,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                     entry(
                         acc::REVENUE_DEDUCTIONS.with(l.item),
                         money(pay_account(l.pay))?,
-                        amount - l.rounded_off,
+                        share.paid(l.pay),
                     )
                     .content(format!(
                         "Повернення товару, проданого {}, {z}",
@@ -325,12 +326,12 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                         l.sale_date.map(kernel::format_date_ua).unwrap_or_default()
                     )),
                 );
-                if !l.rounded_off.is_zero() {
+                if !share.rounded_off.is_zero() {
                     set.entry(
                         entry(
                             acc::REVENUE_DEDUCTIONS.with(l.item),
                             rounding.gain()?,
-                            l.rounded_off,
+                            share.rounded_off,
                         )
                         .content(format!("Заокруглення готівки в чеках повернення, {z}")),
                     );
@@ -406,13 +407,13 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                 }
             }
         }
-        // Writes retail_sales: sales with +, every return with −.
+        // Writes retail_sales: sales with +, every return with −; the revenue is that of the entries.
         let rs = RetailSalesRecord {
             warehouse: Some(store.warehouse),
             item: l.item,
             rate: Some(l.rate),
             qty: l.qty,
-            gross: amount,
+            gross: share.revenue(),
             vat: l.vat,
             sale: l.sale,
         }

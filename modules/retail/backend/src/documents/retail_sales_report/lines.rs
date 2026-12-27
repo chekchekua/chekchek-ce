@@ -1,6 +1,7 @@
 //! The computed lines of a Z-report: the forms of payment, the line kinds, the VAT by rate
-//! allocated to the lines, the shares of the payment totals and the accounting sale values written
-//! off or taken back.
+//! allocated to the lines and the accounting sale values written off or taken back. The money of
+//! the lines by the forms of payment is shared when the report is posted
+//! (`super::posting::shares`).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -54,14 +55,6 @@ pub struct ZLine {
     /// back on the shelf minus [`ZLine::sale`], that is, the revaluation of the returned goods (285
     /// / 946).
     pub revaluation: Amount,
-    /// Shares of the payment totals (sales).
-    pub cash: Amount,
-    pub card: Amount,
-    pub other: Amount,
-    /// The share of the rounding of the cash down (Постанова НБУ № 25 п. 4, 4-1): the part of
-    /// [`ZLine::amount`] that was neither received (a sale — 949) nor paid out (a return — 719).
-    /// The rounding up is no part of a line (`Payments::rounded_up`).
-    pub rounded_off: Amount,
     /// Payment form of a return.
     pub pay: Pay,
     pub sale_date: Option<Date>,
@@ -122,6 +115,14 @@ fn rounded_up(rounding: Amount) -> Amount {
 }
 
 impl Payments {
+    /// The cash not received (not paid out for the returns) of the sums of the checks.
+    pub fn rounded_off(&self) -> (Amount, Amount) {
+        (
+            rounded_off(self.sales_rounding),
+            rounded_off(self.returns_rounding),
+        )
+    }
+
     pub fn of(doc: &Document) -> Result<Payments> {
         let h = ZReportHeader::read_draft(&doc.header).strict()?;
         Ok(Payments {
@@ -378,10 +379,6 @@ pub fn compute_at(
             vat: Amount::ZERO,
             sale: Amount::ZERO,
             revaluation: Amount::ZERO,
-            cash: Amount::ZERO,
-            card: Amount::ZERO,
-            other: Amount::ZERO,
-            rounded_off: Amount::ZERO,
             // saturate: if a row's form of payment is blank, it is cash, the field's default
             // (`Pay::of`)
             pay: pay.unwrap_or(Pay::Cash),
@@ -457,56 +454,6 @@ pub fn compute_at(
                 let amounts: Vec<GrossAmount> = idx.iter().map(|&i| lines[i].amount).collect();
                 for (k, share) in allocate(vat, &amounts)?.into_iter().enumerate() {
                     lines[idx[k]].vat = share;
-                }
-            }
-        }
-    }
-
-    // The sales' payment shares come from the day of their checks for a split report, and from the
-    // header otherwise.
-    for (day, pay) in day_payments(doc)? {
-        let sale_idx: Vec<usize> = (0..lines.len())
-            .filter(|&i| lines[i].kind == LineKind::Sale && (!split || lines[i].day == day))
-            .collect();
-        let amounts: Vec<GrossAmount> = sale_idx.iter().map(|&i| lines[i].amount).collect();
-        for (total, form) in [
-            // The cash before the rounding: the revenue of the lines (their share of the rounding
-            // down is taken off below).
-            (pay.sales_cash - pay.sales_rounding, Pay::Cash),
-            (pay.sales_card, Pay::Card),
-            (pay.sales_other, Pay::Other),
-        ] {
-            for (k, share) in allocate(total, &amounts)?.into_iter().enumerate() {
-                let l = &mut lines[sale_idx[k]];
-                match form {
-                    Pay::Cash => l.cash = share,
-                    Pay::Card => l.card = share,
-                    Pay::Other => l.other = share,
-                }
-            }
-        }
-        // The rounding down of the cash: a share of the lines of the sales, and of the lines of the
-        // returns paid in cash.
-        let return_idx: Vec<usize> = (0..lines.len())
-            .filter(|&i| {
-                lines[i].kind != LineKind::Sale
-                    && lines[i].pay == Pay::Cash
-                    && (!split || lines[i].day == day)
-            })
-            .collect();
-        for (rounding, idx) in [
-            (pay.sales_rounding, &sale_idx),
-            (pay.returns_rounding, &return_idx),
-        ] {
-            let amounts: Vec<GrossAmount> = idx.iter().map(|&i| lines[i].amount).collect();
-            for (k, share) in allocate(rounded_off(rounding), &amounts)?
-                .into_iter()
-                .enumerate()
-            {
-                let line = &mut lines[idx[k]];
-                line.rounded_off = share;
-                if line.kind == LineKind::Sale {
-                    line.cash -= share;
                 }
             }
         }

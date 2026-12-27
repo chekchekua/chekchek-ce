@@ -31,6 +31,12 @@ class FopPageHarness extends Harness {
 
   TitledCardHarness get statusCard =>
       byKey(TitledCardHarness.kind, const Key('fop-status'));
+
+  /// The warning of the status card: the monthly rate was entered in an earlier
+  /// year.
+  WidgetHarness get rateNote =>
+      byKey(WidgetHarness.kind, const Key('fop-rate-note'));
+
   TitledCardHarness get limitCard =>
       byKey(TitledCardHarness.kind, const Key('fop-limit'));
 

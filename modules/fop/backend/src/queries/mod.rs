@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod commission_twice;
+pub mod council_rate;
 pub mod declaration;
 pub mod esv;
 pub mod fixed_month;

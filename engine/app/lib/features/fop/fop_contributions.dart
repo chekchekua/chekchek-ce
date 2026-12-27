@@ -1,11 +1,14 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/models/org_profile.dart';
 import '../../core/models/sections.dart';
 import '../../core/modules/slot.dart';
 import '../dashboard/dashboard_slots.dart';
+import '../regforms/regform_slots.dart';
 import '../setup/setup_slots.dart';
 import 'fop_api.dart';
 import 'fop_dashboard_card.dart';
+import 'fop_routes.dart';
 import 'fop_setup/fop_setup.dart';
 
 /// What the client module `fop` of `fop/` adds to the slots of the
@@ -29,7 +32,26 @@ final fopContributions = <Contribution>[
       refresh: _refresh,
     ),
   ),
+  // The deadlines of a ФОП are on «Панель ФОП», not in «Календар звітності».
+  ownTaxCalendar.add(
+    OwnTaxCalendar(
+      applies: (profile) => profile.isFop,
+      message: _deadlinesOfFop,
+      location: FopRoutes.root,
+    ),
+  ),
 ];
+
+/// Where a ФОП finds its deadlines. The tax calendar has no reports of an
+/// employer and no VAT return, so whoever files them reads where their last day
+/// is.
+String _deadlinesOfFop(OrgProfile profile) => [
+  'Строки податків і звітів ФОП — у «Податковому календарі ФОП» на '
+      '«Панелі ФОП».',
+  if (profile.flag('hasEmployees') || profile.vatPayer)
+    'Звітів за працівників і декларації з ПДВ там немає: їхній строк подання — '
+        'у пакеті форми в «Регламентованій звітності».',
+].join(' ');
 
 /// Refreshes the single tax status and calendar for every organization and
 /// date.

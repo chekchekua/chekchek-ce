@@ -5,6 +5,8 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/format/formatters.dart';
+import '../../../core/models/org_profile.dart';
+import '../../../core/modules/active_modules.dart';
 import '../../../core/session.dart';
 import '../../../core/ui/actions/action_buttons/action_buttons.dart';
 import '../../../core/ui/actions/action_host/action_host.dart';
@@ -16,6 +18,7 @@ import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
 import '../../../shell/routes.dart';
 import '../../help/help_link.dart';
+import '../regform_slots.dart';
 import '../regforms_calendar.dart';
 import '../regforms_filing.dart';
 import '../regforms_filing_strip/regforms_filing_strip.dart';
@@ -41,7 +44,9 @@ String regCalendarTarget(RegCalendarLine l) =>
 /// number of months set in the program, 3 by default), with their deadlines,
 /// states and sums. The table fills the page; Enter opens the package of the
 /// line's form (for a tax, the return that declares it); Ctrl+Enter marks the
-/// report as filed (or removes the mark).
+/// report as filed (or removes the mark). An organization whose deadlines are in
+/// the tax calendar of a module (a ФОП) gets the way there instead of a table
+/// that would claim nothing is due ([OwnTaxCalendar]).
 class RegformsCalendarPage extends ConsumerWidget {
   const RegformsCalendarPage({super.key});
 
@@ -50,6 +55,7 @@ class RegformsCalendarPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final org = ref.watch(activeOrganizationProvider);
+    final modules = ref.watch(activeModulesProvider);
     return HelpTopicScope(
       topic: _help,
       child: PageFrame(
@@ -61,16 +67,45 @@ class RegformsCalendarPage extends ConsumerWidget {
         child: AsyncView(
           value: org,
           onRetry: () => ref.invalidate(organizationsProvider),
-          data: (o) => o?.id == null
-              ? const EmptyState(
-                  icon: Icons.domain_disabled_outlined,
-                  message: 'Немає організацій. Створіть організацію.',
-                )
-              : _CalendarBody(org: o!.id!),
+          data: (o) {
+            final id = o?.id;
+            if (id == null) {
+              return const EmptyState(
+                icon: Icons.domain_disabled_outlined,
+                message: 'Немає організацій. Створіть організацію.',
+              );
+            }
+            final profile = OrgProfile.of(o);
+            final own = ownTaxCalendarOf(modules, profile);
+            return own == null
+                ? _CalendarBody(org: id)
+                : _OwnCalendar(calendar: own, profile: profile);
+          },
         ),
       ),
     );
   }
+}
+
+/// Where the deadlines of the organization are; Enter opens them at once.
+class _OwnCalendar extends StatelessWidget {
+  const _OwnCalendar({required this.calendar, required this.profile});
+
+  final OwnTaxCalendar calendar;
+  final OrgProfile profile;
+
+  @override
+  Widget build(BuildContext context) => EmptyState(
+    key: const Key('regforms-own-calendar'),
+    icon: Icons.event_note_outlined,
+    message: calendar.message(profile),
+    action: FilledButton(
+      key: const Key('regforms-own-calendar-open'),
+      autofocus: true,
+      onPressed: () => context.go(calendar.location),
+      child: const Text('Відкрити податковий календар'),
+    ),
+  );
 }
 
 class _CalendarBody extends ConsumerStatefulWidget {

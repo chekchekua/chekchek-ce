@@ -186,6 +186,20 @@ engine::notices! {
             norm: NoticeNorm::law("ПКУ", "п. 294.4; п. 25 підрозд. 10 розд. XX"),
             fix: Fix::Informational,
         },
+        /// The monthly rate of groups 1–2 was entered in an earlier year, when the minimum it is a
+        /// percent of was another.
+        CouncilRateOfEarlierYear = "fop.council_rate_of_earlier_year" => NoticeSpec {
+            label: "Ставку єдиного податку груп 1–2 введено за минулий рік",
+            kind: NoticeKind::Warning,
+            condition: "Ставку на місяць у чинному «Податковому статусі» ФОП груп 1–2 введено в \
+                        минулому році, а прожитковий мінімум (група 1) чи мінімальна зарплата \
+                        (група 2) на 1 січня року місяця — інші",
+            norm: NoticeNorm::law("ПКУ", "п. 293.2"),
+            fix: Fix::document(
+                "tax_status",
+                "Звірте рішення місцевої ради й оформіть «Податковий статус» з підставою «Зміна ставки» з 1 січня: нову ставку або ту саму, якщо рада її не змінила",
+            ),
+        },
         /// The single tax of the quarter to pay and the deadlines.
         SingleTaxDue = "fop.single_tax_due" => NoticeSpec {
             label: "Єдиний податок до сплати за квартал",

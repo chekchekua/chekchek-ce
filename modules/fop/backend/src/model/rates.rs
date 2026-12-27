@@ -542,6 +542,9 @@ pub struct YearRates {
     /// The income limits of groups 1–3 (167 / 834 / 1167 minimum wages from 2021, amounts in
     /// hryvnias before that, п. 291.4 ПКУ).
     pub limits: [Amount; 3],
+    /// What the monthly rates of groups 1 and 2 are a percent of (п. 293.2 ПКУ): the subsistence
+    /// minimum (before 2017, the minimum wage) and the minimum wage.
+    pub fixed_rate_base: [Amount; 2],
     /// The maximum monthly rates of groups 1 and 2: 10 % of the subsistence minimum (before 2017,
     /// 10 % of the minimum wage) and 20 % of the minimum wage (п. 293.2 ПКУ).
     pub max_fixed_rate: [Amount; 2],
@@ -595,6 +598,13 @@ impl YearRates {
             let d = g.date();
             let mw = g.get(norms::MIN_WAGE)?;
             let pm = g.get(norms::SUBSISTENCE_MIN_ABLE)?;
+            // What the share of group 1 is taken of depends on the date: the minimum wage before
+            // 2017, the subsistence minimum from 2017 (п. 293.2 ПКУ, Закон № 1791-VIII). It is a
+            // choice read from the database; its gap is the «не задано» of the posting.
+            let g1_base = match FOP_G1_MAX_RATE_BASE.on(g.reads(), d)? {
+                G1RateBase::MinWage => mw,
+                G1RateBase::SubsistenceMin => pm,
+            };
             Ok(YearRates {
                 year: year.get(),
                 min_wage: mw,
@@ -604,15 +614,9 @@ impl YearRates {
                     limit(g, year, FOP_LIMIT_MULT_G2, FOP_LIMIT_AMOUNT_G2, mw)?,
                     limit(g, year, FOP_LIMIT_MULT_G3, FOP_LIMIT_AMOUNT_G3, mw)?,
                 ],
+                fixed_rate_base: [g1_base, mw],
                 max_fixed_rate: [
-                    // What the share is taken of depends on the date: the minimum wage before 2017,
-                    // the subsistence minimum from 2017 (п. 293.2 ПКУ, Закон № 1791-VIII). It is a
-                    // choice read from the database; its gap is the «не задано» of the posting.
-                    match FOP_G1_MAX_RATE_BASE.on(g.reads(), d)? {
-                        G1RateBase::MinWage => mw,
-                        G1RateBase::SubsistenceMin => pm,
-                    }
-                    .part(g.get(FOP_G1_MAX_RATE_SHARE)?, k),
+                    g1_base.part(g.get(FOP_G1_MAX_RATE_SHARE)?, k),
                     mw.part(g.get(FOP_G2_MAX_RATE_SHARE)?, k),
                 ],
                 // Single tax payers pay the levy from 01.01.2025; before that there is none.

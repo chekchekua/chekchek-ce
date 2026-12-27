@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::model::rates::YearRates;
 use crate::model::status::Timeline;
+use crate::queries::council_rate::EarlierRate;
 use crate::queries::limit::{self, LimitState};
 
 engine::input! {
@@ -38,6 +39,8 @@ pub struct StatusOutput {
     pub vat_payer: bool,
     /// The monthly rate of groups 1–2 set by the local council.
     pub fixed_rate: Option<Amount>,
+    /// Why the monthly rate must be checked: it was entered in an earlier year.
+    pub fixed_rate_note: Option<String>,
     /// The status in words.
     pub label: Option<String>,
     /// The date the status is valid from.
@@ -120,6 +123,8 @@ pub(crate) fn status_on(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<Statu
         fixed_rate: s
             .filter(|s| s.group.is_some_and(crate::model::status::Group::is_fixed))
             .map(|s| s.fixed_rate),
+        fixed_rate_note: EarlierRate::of_month(ctx, org, &t, Period::of(date))?
+            .map(|rate| rate.what()),
         label: s.map(|s| s.label_on(ctx, date)).transpose()?,
         valid_from: s.map(|s| s.valid_from),
         document: s.map(|s| s.doc),

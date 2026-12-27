@@ -52,6 +52,12 @@ const fopWizardTaxes = <WizardTax>[
     applies: paysSingleTax,
   ),
   WizardTax(
+    'military_levy_legal',
+    'Військовий збір юридичної особи — платника єдиного податку групи 3',
+    kinds: {OrgKind.legal},
+    applies: paysSingleTax,
+  ),
+  WizardTax(
     'military_levy_fop',
     'Військовий збір ФОП — платника єдиного податку',
     kinds: {OrgKind.fop},

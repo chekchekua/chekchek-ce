@@ -600,6 +600,7 @@ mod tests {
             min_wage: a("8647"),
             subsistence: a("3328"),
             limits: [a("1444049"), a("7211598"), a("10091049")],
+            fixed_rate_base: [a("3328.00"), a("8647.00")],
             max_fixed_rate: [a("332.80"), a("1729.40")],
             military_levy_monthly: a("864.70"),
             rate_vat: Percent::from_int(3),

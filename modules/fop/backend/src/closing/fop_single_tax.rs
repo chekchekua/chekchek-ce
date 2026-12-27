@@ -16,6 +16,7 @@ use crate::model::policy::{FopPolicy, SingleTaxExpenseAccount};
 use crate::model::rates::YearRates;
 use crate::model::status::{Group, ThirdGroupRate, Timeline};
 use crate::model::taxes::{FopExpense, FopTax};
+use crate::queries::council_rate::EarlierRate;
 use crate::queries::{declaration, fixed_month, prior_refunds};
 
 pub struct SingleTaxStep;
@@ -161,6 +162,11 @@ impl ClosingStep for SingleTaxStep {
                     )
                     .into(),
                 );
+            }
+            if f.single_tax.is_positive()
+                && let Some(rate) = EarlierRate::of_month(&ctx, org, &t, period)?
+            {
+                out.diagnostics.push(rate.notice().into());
             }
             accrual(
                 &mut out,

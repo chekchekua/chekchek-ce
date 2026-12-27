@@ -55,11 +55,11 @@
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 | `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
 
-Приклад (Сценарій «Календар ФОП другої групи: передоплата єдиного податку за січень 2026, сплачена 19.12.2025, у «Сплачено» 2026 року не враховується», крок 3):
+Приклад (Сценарій «Профіль ФОП групи 2 з працівником і роздробом: I квартал 2026 — закупівля, продаж за готівку, зарплата, ЄП 1 729,40, ВЗ 864,70 і ЄСВ за себе 1 902,34 на місяць, закриття січня–березня», крок 39):
 
 ```json
 {"org":"$org","year":2026}
-→ [{"due":"2026-01-20","kind":"single_tax","label":"Єдиний податок групи 2","period":"січень 2026","tax":"single_tax_fop","accrued":"1600.00","paid":"0.00","balance":"1600.00","status":"DUE"},{"due":"2026-01-20","kind":"military_levy","label":"Військовий збір ФОП","period":"січень 2026","tax":"military_levy_fop","accrued":"864.70","paid":"0.00","balance":"864.70","status":"DUE"},{"due":"2026-02-20","kind":"single_tax","label":"Єдиний податок групи 2","period":"лютий 2026","tax":"single_tax_fop","accrued":"1600.00","paid":"0.00","balance":"1600.00","status":"DUE"}]
+→ [{"due":"2026-01-20","kind":"single_tax","label":"Єдиний податок групи 2","period":"січень 2026","tax":"single_tax_fop","accrued":"1729.40","paid":"1729.40","balance":"0.00","status":"PAID"},{"due":"2026-01-20","kind":"military_levy","label":"Військовий збір ФОП","period":"січень 2026","tax":"military_levy_fop","accrued":"864.70","paid":"864.70","balance":"0.00","status":"PAID"},{"due":"2026-02-20","kind":"single_tax","label":"Єдиний податок групи 2","period":"лютий 2026","tax":"single_tax_fop","accrued":"1729.40","paid":"1729.40","balance":"0.00","status":"PAID"}]
 ```
 
 Помилки з випадків:
@@ -202,7 +202,7 @@
 | `date` | `Date` |  | Дата | `["date"]` |
 
 Результат: об'єкт.
- Поля: `date`, `payer`, `system`, `group`, `rate`, `vatPayer`, `fixedRate`, `label`, `validFrom`, `document`, `limit`.
+ Поля: `date`, `payer`, `system`, `group`, `rate`, `vatPayer`, `fixedRate`, `fixedRateNote`, `label`, `validFrom`, `document`, `limit`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
@@ -213,7 +213,7 @@
 
 ```json
 {"org":"$org","date":"2026-10-21"}
-→ {"date":"2026-10-21","payer":false,"system":null,"group":null,"rate":null,"vatPayer":false,"fixedRate":null,"label":null,"validFrom":null,"document":null,"limit":null}
+→ {"date":"2026-10-21","payer":false,"system":null,"group":null,"rate":null,"vatPayer":false,"fixedRate":null,"fixedRateNote":null,"label":null,"validFrom":null,"document":null,"limit":null}
 ```
 
 Помилки з випадків:
