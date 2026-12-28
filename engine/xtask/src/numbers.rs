@@ -1,5 +1,5 @@
 //! `cargo xtask numbers [--write]`: the numbers in the text of `ENGINEERING.md` against the tree.
-//! The document says how many checks there are, how many long functions are left, how many tests
+//! The document says how large the engine is, how many long functions are left, how many tests
 //! prove the program. Counted by hand, such numbers are wrong a week later.
 //!
 //! Every number stands between two pieces of its sentence ([`Number`]). A sentence that was
@@ -9,8 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::checks::{CHECKS, code_shape, saturate_marks};
-use crate::rules::{Gate, RULES};
+use crate::checks::code_shape;
 use crate::workspace::{self, Input};
 
 const DOCUMENT: &str = "ENGINEERING.md";
@@ -85,51 +84,32 @@ fn place_of(text: &str, number: &Number) -> Result<std::ops::Range<usize>, Strin
 }
 
 fn count(root: &Path, input: &Input) -> Result<Vec<Number>, String> {
-    let not_everywhere = RULES
-        .iter()
-        .filter(|r| matches!(r.gate, Gate::AllBut(places) if !places.is_empty()))
-        .count();
-    let checks = CHECKS.len() + RULES.len();
     let long = code_shape::long_functions(input)?
         .iter()
         .filter(|(key, _)| key.ends_with(&format!(">{}", code_shape::LONG[0])))
         .filter_map(|(_, f)| f.count)
         .sum::<u64>();
-    let marks = saturate_marks::marks(input)?
-        .values()
-        .filter_map(|f| f.count)
-        .sum::<u64>();
-
-    let tests = |folder: &str| rust_tests(&root.join(folder));
     let engine_lines = lines_in(&root.join("engine/crates/engine/src"))?;
     let flutter = root.join("engine/app/test");
     let number = |before, after, now| Number { before, after, now };
     let seal_cases = files(&root.join("engine/crates/engine-seal/tests"), "rs")?.len() as u64;
-    let client_tests = flutter_tests(&flutter)?;
+    let client_tests = flutter_tests(&flutter)?
+        + flutter_tests(&root.join("modules"))?
+        + flutter_tests(&root.join("edition"))?;
     let architecture_tests = flutter_tests(&flutter.join("architecture"))?;
 
     Ok(vec![
-        number(
-            "- **",
-            " перевірок `check-deps` ще не охоплюють",
-            format!("{not_everywhere} із {checks}"),
-        ),
         number(
             "довгі функції:** понад ",
             " довші за 100 рядків",
             rounded_down(long, 50),
         ),
         number(
-            "Пояснень `// saturate:` близько ",
-            ", і не всі",
-            rounded(marks, 100),
-        ),
-        number(
             "`engine` завеликий:** близько ",
             " тисяч рядків",
             rounded(engine_lines / 1000, 10),
         ),
-        number("- **≈ ", " тестів Rust**", rounded(tests("")?, 100)),
+        number("- **≈ ", " тестів Rust**", rounded(rust_tests(root)?, 100)),
         number(
             "- **≈ ",
             " тестів «не компілюється»**",
@@ -140,11 +120,6 @@ fn count(root: &Path, input: &Input) -> Result<Vec<Number>, String> {
             "з них ≈ ",
             " — архітектурні",
             rounded(architecture_tests, 50),
-        ),
-        number(
-            "у зарплати понад ",
-            " власних тестів",
-            rounded_down(tests("modules/payroll")?, 50),
         ),
     ])
 }
