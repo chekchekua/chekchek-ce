@@ -42,6 +42,16 @@ sha256_check() {
   if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi
 }
 
+# Git Bash of the Windows runner has no unzip; the tar of Windows itself (bsdtar) reads zip, the tar
+# of Git Bash (GNU) does not
+unpack_zip() {
+  if command -v cygpath >/dev/null; then
+    "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$1")" -C "$(cygpath -w "$2")"
+  else
+    unzip -q "$1" -d "$2"
+  fi
+}
+
 sdk="$HOME/flutter-sdk/flutter"
 mark="$HOME/flutter-sdk/.archive-sha256"  # which archive the cached SDK came from
 if [[ ! -x "$sdk/bin/flutter" ]] || [[ "$(cat "$mark" 2>/dev/null)" != "$sum" ]]; then
@@ -53,7 +63,7 @@ if [[ ! -x "$sdk/bin/flutter" ]] || [[ "$(cat "$mark" 2>/dev/null)" != "$sum" ]]
   mkdir -p "$HOME/flutter-sdk"
   case "$archive" in
     *.tar.xz) tar -xJf "$archive" -C "$HOME/flutter-sdk" ;;
-    *.zip) unzip -q "$archive" -d "$HOME/flutter-sdk" ;;
+    *.zip) unpack_zip "$archive" "$HOME/flutter-sdk" ;;
   esac
   rm -f "$archive"
   echo "$sum" > "$mark"
