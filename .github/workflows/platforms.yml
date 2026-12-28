@@ -191,7 +191,8 @@ jobs:
           DESKTOP: ${{ matrix.desktop }}
         run: |
           cd engine/app
-          flutter build "$DESKTOP" --release --dart-define=OBLIK_DESKTOP=true
+          flutter build "$DESKTOP" --release -t ../../edition/client/lib/main.dart \
+            --dart-define=OBLIK_DESKTOP=true
       - name: Only the dependencies stay in the cache
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: cargo clean --workspace
